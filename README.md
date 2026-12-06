@@ -8,8 +8,11 @@ Requires macOS 13 or later and the Xcode Command Line Tools (for `swiftc`):
 
 ```sh
 xcode-select --install
-brew install --cask kayametehan/homebrew-musiclock/musiclock
+brew trust --cask kayametehan/musiclock/musiclock
+brew install --cask kayametehan/musiclock/musiclock
 ```
+
+The trust command is required once for Homebrew's custom-tap security prompt.
 
 The installer builds the screen saver locally, installs the MusicLock bridge as a LaunchAgent, and checks that the local bridge starts. Then select **MusicLock** in **System Settings → Screen Saver**.
 

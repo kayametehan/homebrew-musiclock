@@ -158,4 +158,4 @@ fi
 
 DEPLOYMENT_STARTED=0
 echo "MusicLock güncellendi. Yerel güncelleme: $PROJECT_ROOT/build.sh"
-echo "Homebrew ile güncelle: brew upgrade kayametehan/homebrew-musiclock/musiclock"
+echo "Homebrew ile güncelle: brew upgrade --cask musiclock"

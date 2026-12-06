@@ -549,7 +549,7 @@ final class BridgeServer {
                     "trackLoaded": hasTrack,
                     "uptimeSeconds": uptime,
                     "source": source,
-                    "version": "1.3.0"
+                    "version": "1.3.1"
                 ]
                 let body = (try? JSONSerialization.data(withJSONObject: health)) ?? Data(#"{"ok":true}"#.utf8)
                 respond(to: client, status: "200 OK", contentType: "application/json", body: body)

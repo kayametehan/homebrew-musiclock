@@ -39,8 +39,6 @@ enum SaverTheme {
 
 struct SaverPreferences: Equatable {
     var themeIndex: Int = 0
-    var showClock: Bool = true
-    var use24Hour: Bool = true
     var showSecondaryControls: Bool = true
     var autoHideControls: Bool = true
     var burnInProtection: Bool = true
@@ -67,8 +65,6 @@ struct SaverPreferences: Equatable {
         func bool(_ key: String, _ fallback: Bool) -> Bool {
             defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
         }
-        prefs.showClock = bool("showClock", prefs.showClock)
-        prefs.use24Hour = bool("use24Hour", prefs.use24Hour)
         prefs.showSecondaryControls = bool("showSecondaryControls", prefs.showSecondaryControls)
         prefs.autoHideControls = bool("autoHideControls", prefs.autoHideControls)
         prefs.burnInProtection = bool("burnInProtection", prefs.burnInProtection)
@@ -80,8 +76,6 @@ struct SaverPreferences: Equatable {
     func save() {
         let defaults = Self.store
         defaults.set(themeIndex, forKey: "themeIndex")
-        defaults.set(showClock, forKey: "showClock")
-        defaults.set(use24Hour, forKey: "use24Hour")
         defaults.set(showSecondaryControls, forKey: "showSecondaryControls")
         defaults.set(autoHideControls, forKey: "autoHideControls")
         defaults.set(burnInProtection, forKey: "burnInProtection")
@@ -147,7 +141,6 @@ final class SaverMusicManager: ObservableObject {
     private var lastMouseMoveDate: Date = Date()
     private var lastDriftDate: Date = Date()
     private var toastToken: Int = 0
-    private var windowLayerCache: [Int: Int] = [:]
 
     private lazy var noCacheSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -217,7 +210,7 @@ final class SaverMusicManager: ObservableObject {
         }
     }
 
-    // MARK: Clock, hit testing and idle handling
+    // MARK: Hit testing and idle handling
 
     private func tick() {
         let currentPos: TimeInterval
@@ -235,7 +228,7 @@ final class SaverMusicManager: ObservableObject {
         let isDown = (NSEvent.pressedMouseButtons & 1) != 0 || CGEventSource.buttonState(.hidSystemState, button: .left)
         defer { wasMouseDown = isDown }
 
-        guard isSaverActive, let view = hostView, let window = view.window else {
+        guard isSaverActive, let window = hostView?.window else {
             if hoveredControl != nil { hoveredControl = nil }
             return
         }
@@ -259,24 +252,22 @@ final class SaverMusicManager: ObservableObject {
             }
         }
 
-        // Only react when the mouse is over *this* saver's window and the saver is really what
-        // the user sees at that point. On macOS 14+ the legacyScreenSaver process keeps running
-        // after the saver is dismissed; without this check clicks on the desktop at the same
-        // coordinates as the buttons kept controlling playback.
-        guard window.frame.contains(loc),
-              window.isVisible,
-              window.occlusionState.contains(.visible),
-              saverCoversScreen(at: loc, ownWindow: window) else {
+        // Map the mouse to this view using the screen it is on (the saver fills its screen).
+        // With several displays every screen has its own saver instance, so ignore the mouse
+        // when it is on another screen; otherwise one click would be handled twice.
+        guard let mouseScreen = NSScreen.screens.first(where: { $0.frame.contains(loc) }) ?? NSScreen.main else {
+            if hoveredControl != nil { hoveredControl = nil }
+            return
+        }
+        if let ownScreen = window.screen,
+           NSScreen.screens.contains(ownScreen),
+           ownScreen.frame != mouseScreen.frame {
             if hoveredControl != nil { hoveredControl = nil }
             return
         }
 
-        let windowPoint = window.convertPoint(fromScreen: loc)
-        let local = view.convert(windowPoint, from: nil)
-        let pt = CGPoint(x: local.x, y: view.isFlipped ? local.y : view.bounds.height - local.y)
-        let hitEntry = controlsVisible
-            ? controlFrames.first(where: { $0.value.insetBy(dx: -4, dy: -4).contains(pt) })
-            : nil
+        let pt = CGPoint(x: loc.x - mouseScreen.frame.minX, y: mouseScreen.frame.maxY - loc.y)
+        let hitEntry = controlFrames.first(where: { $0.value.insetBy(dx: -4, dy: -4).contains(pt) })
         let hitID = hitEntry?.key
 
         if hoveredControl != hitID {
@@ -287,10 +278,8 @@ final class SaverMusicManager: ObservableObject {
 
         guard isDown && !wasMouseDown else { return }
         lastMouseMoveDate = now
-        guard controlsVisible else {
-            // The first click on hidden controls only reveals them.
+        if !controlsVisible {
             withAnimation(.easeOut(duration: 0.25)) { controlsVisible = true }
-            return
         }
         guard let entry = hitEntry else { return }
         handleClick(on: entry.key, frame: entry.value, at: pt)
@@ -311,29 +300,6 @@ final class SaverMusicManager: ObservableObject {
         } else {
             triggerControl(id)
         }
-    }
-
-    /// True when the topmost window under the mouse is this saver's window or something at or
-    /// above screen-saver level (e.g. the lock screen shield). A regular app window, the Dock or
-    /// the menu bar being topmost means the saver is not actually on screen.
-    private func saverCoversScreen(at loc: NSPoint, ownWindow: NSWindow) -> Bool {
-        let top = NSWindow.windowNumber(at: loc, belowWindowWithWindowNumber: 0)
-        if top == ownWindow.windowNumber { return true }
-        guard top > 0 else { return true }
-
-        let layer: Int
-        if let cached = windowLayerCache[top] {
-            layer = cached
-        } else {
-            guard let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(top)) as? [[String: Any]],
-                  let value = info.first?[kCGWindowLayer as String] as? Int else {
-                return false
-            }
-            if windowLayerCache.count > 64 { windowLayerCache.removeAll() }
-            windowLayerCache[top] = value
-            layer = value
-        }
-        return layer >= Int(CGWindowLevelForKey(.screenSaverWindow))
     }
 
     // MARK: Commands
@@ -834,7 +800,7 @@ final class SaverMusicManager: ObservableObject {
     private func lyricsRequest(_ url: URL, trackKey: String, completion: @escaping (LyricsLookup) -> Void) {
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
-        req.setValue("MusicLockSaver/1.4.0 (https://github.com/kayametehan/homebrew-musiclock)", forHTTPHeaderField: "User-Agent")
+        req.setValue("MusicLockSaver/1.4.1 (https://github.com/kayametehan/homebrew-musiclock)", forHTTPHeaderField: "User-Agent")
 
         let task = URLSession.shared.dataTask(with: req) { data, response, error in
             let statusCode = (response as? HTTPURLResponse)?.statusCode
@@ -1111,46 +1077,6 @@ struct VinylDiscView: View {
     }
 }
 
-struct ClockView: View {
-    let use24Hour: Bool
-
-    private static let dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "tr_TR")
-        formatter.setLocalizedDateFormatFromTemplate("EEEEdMMMM")
-        return formatter
-    }()
-
-    private static let time24: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-
-    private static let time12: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "h:mm"
-        return formatter
-    }()
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            VStack(spacing: 2) {
-                Text((use24Hour ? Self.time24 : Self.time12).string(from: context.date))
-                    .font(.system(size: 42, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.92))
-                Text(Self.dateFormatter.string(from: context.date))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.55))
-            }
-            .shadow(color: .black.opacity(0.35), radius: 10)
-        }
-    }
-}
-
 private func hitFrame(_ id: String, inset: CGFloat = 0, dy: CGFloat? = nil) -> some View {
     GeometryReader { g in
         Color.clear.preference(
@@ -1273,22 +1199,17 @@ struct ThemePillButton: View {
         let isHovered = player.hoveredControl == "theme"
         let isPressed = player.pressedControl == "theme"
 
-        HStack(spacing: 8) {
-            Image(systemName: SaverTheme.icons[mode])
-                .font(.system(size: 13, weight: .semibold))
-            Text(SaverTheme.names[mode])
-                .font(.system(size: 13, weight: .semibold))
-        }
-        .foregroundStyle(.white.opacity(isHovered ? 1.0 : 0.72))
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(
-            Capsule()
-                .fill(Color.white.opacity(isPressed ? 0.28 : (isHovered ? 0.18 : 0.10)))
-        )
-        .scaleEffect(isPressed ? 0.94 : (isHovered ? 1.05 : 1.0))
-        .background(hitFrame("theme"))
-        .opacity(player.controlsVisible ? 1 : 0)
+        Image(systemName: SaverTheme.icons[mode])
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.white.opacity(isHovered ? 1.0 : 0.72))
+            .frame(width: 38, height: 38)
+            .background(
+                Circle()
+                    .fill(Color.white.opacity(isPressed ? 0.28 : (isHovered ? 0.18 : 0.10)))
+            )
+            .scaleEffect(isPressed ? 0.94 : (isHovered ? 1.05 : 1.0))
+            .background(hitFrame("theme"))
+            .opacity(player.controlsVisible ? 1 : 0)
     }
 }
 
@@ -1406,33 +1327,8 @@ struct SaverMusicView: View {
             HStack(alignment: .top) {
                 ThemePillButton(player: player)
                 Spacer()
-                statusPill
-            }
-            if player.prefs.showClock {
-                ClockView(use24Hour: player.prefs.use24Hour)
-                    .offset(y: -10)
             }
         }
-    }
-
-    private var statusPill: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(player.bridgeConnected ? Color.green.opacity(0.82) : Color.red.opacity(0.82))
-                .frame(width: 7, height: 7)
-            Text(player.bridgeConnected ? "Bağlı" : "Bağlantı yok")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.58))
-            if !player.mediaSource.isEmpty {
-                Text(player.mediaSource)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.42))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Capsule().fill(Color.white.opacity(0.08)))
-        .opacity(player.controlsVisible || !player.bridgeConnected ? 1 : 0)
     }
 
     @ViewBuilder
@@ -1822,10 +1718,6 @@ struct SaverConfigView: View {
                 }
             }
 
-            Toggle("Saat ve tarihi göster", isOn: $model.prefs.showClock)
-            Toggle("24 saat biçimi", isOn: $model.prefs.use24Hour)
-                .disabled(!model.prefs.showClock)
-                .padding(.leading, 18)
             Toggle("Ses, karıştır ve tekrar kontrolleri", isOn: $model.prefs.showSecondaryControls)
             Toggle("Fare hareketsizken kontrolleri gizle", isOn: $model.prefs.autoHideControls)
             Toggle("Ekran izi koruması (içeriği yavaşça kaydır)", isOn: $model.prefs.burnInProtection)
@@ -1909,6 +1801,7 @@ class MusicLockSaverView: ScreenSaverView {
         center.addObserver(self, selector: #selector(screenSaverWillStop(_:)), name: Notification.Name("com.apple.screensaver.willstop"), object: nil)
         center.addObserver(self, selector: #selector(screenSaverDidStop(_:)), name: Notification.Name("com.apple.screensaver.didstop"), object: nil)
         center.addObserver(self, selector: #selector(screenSaverDidStart(_:)), name: Notification.Name("com.apple.screensaver.didstart"), object: nil)
+        center.addObserver(self, selector: #selector(screenDidUnlock(_:)), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
     }
 
     private func syncActiveState() {
@@ -1927,22 +1820,40 @@ class MusicLockSaverView: ScreenSaverView {
         manager?.setActive(false)
     }
 
+    /// True while the login session is locked. On the lock screen the saver keeps running
+    /// behind the lock UI, and that is exactly where its buttons are used.
+    private static func sessionIsLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        return (session["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
     @objc private func screenSaverWillStop(_ notification: Notification) {
+        guard !Self.sessionIsLocked() else { return }
         deactivate()
     }
 
     @objc private func screenSaverDidStop(_ notification: Notification) {
+        guard !Self.sessionIsLocked() else { return }
         deactivate()
+        scheduleExitIfIdle()
+    }
+
+    /// The user is back at the desktop: the saver is gone, whatever the saver lifecycle said.
+    @objc private func screenDidUnlock(_ notification: Notification) {
+        deactivate()
+        scheduleExitIfIdle()
+    }
+
+    /// On macOS 14+ legacyScreenSaver is not terminated when the saver ends, so old instances
+    /// keep their timers and global mouse polling alive (clicks on the desktop used to control
+    /// playback). Exit the host process once the saver is gone, unless it hosts a preview.
+    private func scheduleExitIfIdle() {
         guard #available(macOS 14.0, *) else { return }
-        // On macOS 14+ legacyScreenSaver is not terminated when the saver ends, so old saver
-        // instances (and their timers and global mouse polling) pile up. Exit the host process
-        // once the saver has stopped, unless it also hosts a System Settings preview.
-        let hostsPreview = Self.liveViews.allObjects.contains { $0.isPreview }
-        guard !hostsPreview else { return }
+        guard !Self.liveViews.allObjects.contains(where: { $0.isPreview }) else { return }
         Self.exitWorkItem?.cancel()
         let work = DispatchWorkItem {
-            let stillStopped = MusicLockSaverView.liveViews.allObjects.allSatisfy { $0.stoppedBySystem || !$0.isAnimatingSaver }
-            if stillStopped { exit(0) }
+            let allStopped = MusicLockSaverView.liveViews.allObjects.allSatisfy { $0.stoppedBySystem || !$0.isAnimatingSaver }
+            if allStopped && !MusicLockSaverView.sessionIsLocked() { exit(0) }
         }
         Self.exitWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)

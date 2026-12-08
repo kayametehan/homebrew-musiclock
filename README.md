@@ -9,7 +9,7 @@ MusicLock is a macOS screen saver that displays the current Apple Music or Spoti
 - Playback controls: play/pause, previous/next, ±10 s, seek on the progress bar or by clicking a lyric line
 - Volume, shuffle and repeat controls
 - Five layouts (Classic, Vinyl, Poster, Aurora, Minimal) with an accent color taken from the artwork
-- Clock and date, auto-hiding controls and slow content drift against burn-in
+- Auto-hiding controls and slow content drift against burn-in
 - Settings via **System Settings → Screen Saver → MusicLock → Options…**
 
 ### Keyboard shortcuts

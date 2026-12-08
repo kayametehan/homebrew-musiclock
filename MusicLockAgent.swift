@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-let musicLockVersion = "1.4.0"
+let musicLockVersion = "1.4.1"
 
 enum MediaSource: String {
     case spotify = "Spotify"

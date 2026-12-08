@@ -1,6 +1,6 @@
 cask "musiclock" do
   version "1.4.0"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "5e283575b8bebae6b150b5819cb46341ad3d787a27abdb2edc320c5487d8197d"
 
   url "https://github.com/kayametehan/homebrew-musiclock/releases/download/v#{version}/musiclock-#{version}.tar.gz"
   name "MusicLock"

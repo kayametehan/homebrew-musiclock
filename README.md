@@ -2,6 +2,28 @@
 
 MusicLock is a macOS screen saver that displays the current Apple Music or Spotify track, synchronized lyrics, and playback controls.
 
+## Features
+
+- Now playing from Spotify or Apple Music (the app that is actually playing wins when both are open)
+- Synchronized lyrics from LRCLIB with a fuzzy-search fallback, instrumental detection and a lyrics timing offset
+- Playback controls: play/pause, previous/next, ±10 s, seek on the progress bar or by clicking a lyric line
+- Volume, shuffle and repeat controls
+- Five layouts (Classic, Vinyl, Poster, Aurora, Minimal) with an accent color taken from the artwork
+- Clock and date, auto-hiding controls and slow content drift against burn-in
+- Settings via **System Settings → Screen Saver → MusicLock → Options…**
+
+### Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| Space | Play / pause |
+| ← / → | Back / forward 10 s |
+| N / P | Next / previous track |
+| ↑ / ↓ | Volume |
+| S / R | Shuffle / repeat |
+| [ / ] (or , / .) | Shift lyrics timing by 0.25 s, 0 resets |
+| T | Next layout |
+
 ## Install with Homebrew
 
 Requires macOS 13 or later and the Xcode Command Line Tools (for `swiftc`):

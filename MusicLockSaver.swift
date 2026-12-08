@@ -3,6 +3,9 @@ import SwiftUI
 import AppKit
 import Combine
 import CoreGraphics
+import CoreImage
+
+// MARK: - Models
 
 struct LyricLine: Identifiable, Equatable {
     let id = UUID()
@@ -24,11 +27,80 @@ struct ControlFramePreferenceKey: PreferenceKey {
     }
 }
 
+enum SaverTheme {
+    static let count = 5
+    static let names = ["Klasik", "Plak", "Poster", "Aurora", "Minimal"]
+    static let icons = ["square.split.2x1", "opticaldisc", "rectangle.portrait", "sparkles", "text.alignleft"]
+
+    static func normalized(_ index: Int) -> Int {
+        (index % count + count) % count
+    }
+}
+
+struct SaverPreferences: Equatable {
+    var themeIndex: Int = 0
+    var showClock: Bool = true
+    var use24Hour: Bool = true
+    var showSecondaryControls: Bool = true
+    var autoHideControls: Bool = true
+    var burnInProtection: Bool = true
+    var lyricsOffset: Double = 0
+
+    private static let moduleName = "com.mete.musiclock.saver"
+
+    private static var store: UserDefaults {
+        ScreenSaverDefaults(forModuleWithName: moduleName) ?? .standard
+    }
+
+    static func load() -> SaverPreferences {
+        let defaults = store
+        var prefs = SaverPreferences()
+
+        if defaults.object(forKey: "themeIndex") != nil {
+            prefs.themeIndex = defaults.integer(forKey: "themeIndex")
+        } else {
+            // Migrate the theme chosen with MusicLock 1.3.x.
+            prefs.themeIndex = UserDefaults.standard.integer(forKey: "MusicLockThemeIndex")
+        }
+        prefs.themeIndex = SaverTheme.normalized(prefs.themeIndex)
+
+        func bool(_ key: String, _ fallback: Bool) -> Bool {
+            defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
+        }
+        prefs.showClock = bool("showClock", prefs.showClock)
+        prefs.use24Hour = bool("use24Hour", prefs.use24Hour)
+        prefs.showSecondaryControls = bool("showSecondaryControls", prefs.showSecondaryControls)
+        prefs.autoHideControls = bool("autoHideControls", prefs.autoHideControls)
+        prefs.burnInProtection = bool("burnInProtection", prefs.burnInProtection)
+        let offset = defaults.double(forKey: "lyricsOffset")
+        prefs.lyricsOffset = offset.isFinite ? max(-10, min(10, offset)) : 0
+        return prefs
+    }
+
+    func save() {
+        let defaults = Self.store
+        defaults.set(themeIndex, forKey: "themeIndex")
+        defaults.set(showClock, forKey: "showClock")
+        defaults.set(use24Hour, forKey: "use24Hour")
+        defaults.set(showSecondaryControls, forKey: "showSecondaryControls")
+        defaults.set(autoHideControls, forKey: "autoHideControls")
+        defaults.set(burnInProtection, forKey: "burnInProtection")
+        defaults.set(lyricsOffset, forKey: "lyricsOffset")
+        defaults.synchronize()
+    }
+}
+
+// MARK: - Manager
+
 final class SaverMusicManager: ObservableObject {
-    @Published var title: String = "Müzik Bekleniyor"
-    @Published var artist: String = "Apple Music veya Spotify"
+    static let idleTitle = "Müzik Bekleniyor"
+    static let idleArtist = "Apple Music veya Spotify"
+
+    @Published var title: String = SaverMusicManager.idleTitle
+    @Published var artist: String = SaverMusicManager.idleArtist
     @Published var album: String = ""
     @Published var artwork: NSImage? = nil
+    @Published var accentColor: Color = .white
     @Published var isPlaying: Bool = false
     @Published var position: TimeInterval = 0
     @Published var duration: TimeInterval = 1
@@ -36,19 +108,27 @@ final class SaverMusicManager: ObservableObject {
     @Published var activeLineIndex: Int = 0
     @Published var isLyricsLoading: Bool = false
     @Published var lyricsRequestFailed: Bool = false
+    @Published var isInstrumental: Bool = false
     @Published var ambientBreath: Bool = false
-    @Published var themeIndex: Int = {
-        let savedIndex = UserDefaults.standard.integer(forKey: "MusicLockThemeIndex")
-        return (savedIndex % 5 + 5) % 5
-    }()
+    @Published var prefs: SaverPreferences = .load()
     @Published var hoveredControl: String? = nil
     @Published var pressedControl: String? = nil
     @Published var isSaverActive: Bool = false
     @Published var bridgeConnected: Bool = false
     @Published var bridgeLastUpdate: Date = .distantPast
     @Published var mediaSource: String = ""
+    @Published var volume: Int = -1
+    @Published var shuffle: Bool = false
+    @Published var repeatMode: String = "off"
+    @Published var controlsVisible: Bool = true
+    @Published var driftOffset: CGSize = .zero
+    @Published var toastText: String? = nil
 
+    var themeIndex: Int { prefs.themeIndex }
     var controlFrames: [String: CGRect] = [:]
+    var isPreview: Bool = false
+    /// The view whose coordinate space matches the SwiftUI "SaverRoot" space.
+    weak var hostView: NSView?
 
     private var pollTimer: Timer?
     private var tickTimer: Timer?
@@ -62,6 +142,12 @@ final class SaverMusicManager: ObservableObject {
     private var artRequestSeq: Int = 0
     private var wasMouseDown: Bool = false
     private var lastActionDate: Date = .distantPast
+    private var lastSettingsChangeDate: Date = .distantPast
+    private var lastMouseLocation: NSPoint = NSEvent.mouseLocation
+    private var lastMouseMoveDate: Date = Date()
+    private var lastDriftDate: Date = Date()
+    private var toastToken: Int = 0
+    private var windowLayerCache: [Int: Int] = [:]
 
     private lazy var noCacheSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -75,13 +161,14 @@ final class SaverMusicManager: ObservableObject {
         fetchFromBridge()
 
         let poll = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.fetchFromBridge()
+            guard let self = self, self.isSaverActive || self.isPreview else { return }
+            self.fetchFromBridge()
         }
         RunLoop.main.add(poll, forMode: .common)
         self.pollTimer = poll
 
         let tick = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.advanceClockAndTrackCursor()
+            self?.tick()
         }
         RunLoop.main.add(tick, forMode: .common)
         self.tickTimer = tick
@@ -93,7 +180,46 @@ final class SaverMusicManager: ObservableObject {
         lyricsTask?.cancel()
     }
 
-    private func advanceClockAndTrackCursor() {
+    func invalidate() {
+        pollTimer?.invalidate()
+        tickTimer?.invalidate()
+        lyricsTask?.cancel()
+        pollTimer = nil
+        tickTimer = nil
+    }
+
+    func applyPreferences(_ newPrefs: SaverPreferences) {
+        if newPrefs.themeIndex != prefs.themeIndex {
+            controlFrames.removeAll()
+        }
+        prefs = newPrefs
+        if !newPrefs.burnInProtection {
+            driftOffset = .zero
+        }
+        if !newPrefs.autoHideControls {
+            controlsVisible = true
+        }
+        updateActiveLine(for: position)
+    }
+
+    func setActive(_ active: Bool) {
+        guard isSaverActive != active else { return }
+        isSaverActive = active
+        if active {
+            lastMouseLocation = NSEvent.mouseLocation
+            lastMouseMoveDate = Date()
+            controlsVisible = true
+            // A button that is already held when the saver appears must not count as a click.
+            wasMouseDown = true
+        } else {
+            hoveredControl = nil
+            pressedControl = nil
+        }
+    }
+
+    // MARK: Clock, hit testing and idle handling
+
+    private func tick() {
         let currentPos: TimeInterval
         if isPlaying {
             let elapsed = Date().timeIntervalSince(lastSyncDate)
@@ -107,47 +233,113 @@ final class SaverMusicManager: ObservableObject {
         updateActiveLine(for: currentPos)
 
         let isDown = (NSEvent.pressedMouseButtons & 1) != 0 || CGEventSource.buttonState(.hidSystemState, button: .left)
-        guard isSaverActive else {
-            wasMouseDown = isDown
-            if hoveredControl != nil {
-                hoveredControl = nil
-            }
+        defer { wasMouseDown = isDown }
+
+        guard isSaverActive, let view = hostView, let window = view.window else {
+            if hoveredControl != nil { hoveredControl = nil }
             return
         }
 
+        let now = Date()
         let loc = NSEvent.mouseLocation
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(loc) }) ?? NSScreen.main {
-            let pt = CGPoint(x: loc.x - screen.frame.minX, y: screen.frame.maxY - loc.y)
-            let hitEntry = controlFrames.first(where: { $0.value.insetBy(dx: -4, dy: -4).contains(pt) })
-            let hitID = hitEntry?.key
-
-            if hoveredControl != hitID {
-                withAnimation(.easeOut(duration: 0.12)) {
-                    hoveredControl = hitID
-                }
+        if hypot(loc.x - lastMouseLocation.x, loc.y - lastMouseLocation.y) > 3 {
+            lastMouseLocation = loc
+            lastMouseMoveDate = now
+            if !controlsVisible {
+                withAnimation(.easeOut(duration: 0.25)) { controlsVisible = true }
             }
+        } else if prefs.autoHideControls, controlsVisible, now.timeIntervalSince(lastMouseMoveDate) > 6 {
+            withAnimation(.easeInOut(duration: 0.8)) { controlsVisible = false }
+        }
 
-            if isDown && !wasMouseDown, let entry = hitEntry {
-                if entry.key == "progressBar" {
-                    let ratio = max(0, min(1, Double((pt.x - entry.value.minX) / max(entry.value.width, 1))))
-                    seekTo(ratio * duration)
-                } else if entry.key.hasPrefix("lyric_") {
-                    if let idx = Int(entry.key.replacingOccurrences(of: "lyric_", with: "")),
-                       lyrics.indices.contains(idx) {
-                        if lyrics[idx].isSynchronized {
-                            seekTo(lyrics[idx].time)
-                        }
-                    }
-                } else {
-                    triggerControl(entry.key)
-                }
+        if prefs.burnInProtection, now.timeIntervalSince(lastDriftDate) > 45 {
+            lastDriftDate = now
+            withAnimation(.easeInOut(duration: 6)) {
+                driftOffset = CGSize(width: .random(in: -14...14), height: .random(in: -10...10))
             }
-            wasMouseDown = isDown
+        }
+
+        // Only react when the mouse is over *this* saver's window and the saver is really what
+        // the user sees at that point. On macOS 14+ the legacyScreenSaver process keeps running
+        // after the saver is dismissed; without this check clicks on the desktop at the same
+        // coordinates as the buttons kept controlling playback.
+        guard window.frame.contains(loc),
+              window.isVisible,
+              window.occlusionState.contains(.visible),
+              saverCoversScreen(at: loc, ownWindow: window) else {
+            if hoveredControl != nil { hoveredControl = nil }
+            return
+        }
+
+        let windowPoint = window.convertPoint(fromScreen: loc)
+        let local = view.convert(windowPoint, from: nil)
+        let pt = CGPoint(x: local.x, y: view.isFlipped ? local.y : view.bounds.height - local.y)
+        let hitEntry = controlsVisible
+            ? controlFrames.first(where: { $0.value.insetBy(dx: -4, dy: -4).contains(pt) })
+            : nil
+        let hitID = hitEntry?.key
+
+        if hoveredControl != hitID {
+            withAnimation(.easeOut(duration: 0.12)) {
+                hoveredControl = hitID
+            }
+        }
+
+        guard isDown && !wasMouseDown else { return }
+        lastMouseMoveDate = now
+        guard controlsVisible else {
+            // The first click on hidden controls only reveals them.
+            withAnimation(.easeOut(duration: 0.25)) { controlsVisible = true }
+            return
+        }
+        guard let entry = hitEntry else { return }
+        handleClick(on: entry.key, frame: entry.value, at: pt)
+    }
+
+    private func handleClick(on id: String, frame: CGRect, at pt: CGPoint) {
+        let ratio = max(0, min(1, Double((pt.x - frame.minX) / max(frame.width, 1))))
+        if id == "progressBar" {
+            seekTo(ratio * duration)
+        } else if id == "volumeBar" {
+            setVolume(Int((ratio * 100).rounded()))
+        } else if id.hasPrefix("lyric_") {
+            if let idx = Int(id.dropFirst("lyric_".count)),
+               lyrics.indices.contains(idx),
+               lyrics[idx].isSynchronized {
+                seekTo(lyrics[idx].time - prefs.lyricsOffset)
+            }
+        } else {
+            triggerControl(id)
         }
     }
 
+    /// True when the topmost window under the mouse is this saver's window or something at or
+    /// above screen-saver level (e.g. the lock screen shield). A regular app window, the Dock or
+    /// the menu bar being topmost means the saver is not actually on screen.
+    private func saverCoversScreen(at loc: NSPoint, ownWindow: NSWindow) -> Bool {
+        let top = NSWindow.windowNumber(at: loc, belowWindowWithWindowNumber: 0)
+        if top == ownWindow.windowNumber { return true }
+        guard top > 0 else { return true }
+
+        let layer: Int
+        if let cached = windowLayerCache[top] {
+            layer = cached
+        } else {
+            guard let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(top)) as? [[String: Any]],
+                  let value = info.first?[kCGWindowLayer as String] as? Int else {
+                return false
+            }
+            if windowLayerCache.count > 64 { windowLayerCache.removeAll() }
+            windowLayerCache[top] = value
+            layer = value
+        }
+        return layer >= Int(CGWindowLevelForKey(.screenSaverWindow))
+    }
+
+    // MARK: Commands
+
     func seekTo(_ targetSeconds: TimeInterval) {
-        guard targetSeconds.isFinite else { return }
+        guard targetSeconds.isFinite, !currentTrackKey.isEmpty else { return }
         let now = Date()
         guard now.timeIntervalSince(lastActionDate) > 0.12 else { return }
         lastActionDate = now
@@ -159,8 +351,33 @@ final class SaverMusicManager: ObservableObject {
         updateActiveLine(for: clamped)
 
         let formatted = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), clamped)
-        guard let request = bridgeRequest(path: "/seek/\(formatted)") else { return }
-        noCacheSession.dataTask(with: request).resume()
+        sendToBridge("/seek/\(formatted)")
+    }
+
+    func setVolume(_ value: Int) {
+        guard volume >= 0 else { return }
+        let clamped = max(0, min(100, value))
+        let now = Date()
+        guard now.timeIntervalSince(lastActionDate) > 0.08 else { return }
+        lastActionDate = now
+        lastSettingsChangeDate = now
+        volume = clamped
+        showToast("Ses %\(clamped)")
+        sendToBridge("/volume/\(clamped)")
+    }
+
+    func adjustLyricsOffset(by delta: Double) {
+        var updated = prefs
+        let stepped = ((prefs.lyricsOffset + delta) * 4).rounded() / 4
+        updated.lyricsOffset = delta == 0 ? 0 : max(-10, min(10, stepped))
+        updated.save()
+        prefs = updated
+        updateActiveLine(for: position)
+        showToast(
+            updated.lyricsOffset == 0
+                ? "Söz zamanlaması sıfırlandı"
+                : String(format: "Söz zamanlaması %+.2f sn", updated.lyricsOffset)
+        )
     }
 
     func triggerControl(_ cmd: String) {
@@ -178,14 +395,19 @@ final class SaverMusicManager: ObservableObject {
         }
 
         if cmd == "theme" {
-            let nextTheme = ((themeIndex % 5) + 1) % 5
-            UserDefaults.standard.set(nextTheme, forKey: "MusicLockThemeIndex")
+            var updated = prefs
+            updated.themeIndex = SaverTheme.normalized(prefs.themeIndex + 1)
+            updated.save()
             controlFrames.removeAll()
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                themeIndex = nextTheme
+                prefs = updated
             }
+            showToast("Tema: \(SaverTheme.names[updated.themeIndex])")
             return
         }
+
+        // Playback commands make no sense without a track; avoid starting random playback.
+        guard !currentTrackKey.isEmpty else { return }
 
         switch cmd {
         case "forward":
@@ -204,13 +426,50 @@ final class SaverMusicManager: ObservableObject {
             syncedPosition = position
             lastSyncDate = Date()
             isPlaying.toggle()
+        case "volup", "voldown":
+            guard volume >= 0 else { return }
+            lastSettingsChangeDate = now
+            volume = max(0, min(100, volume + (cmd == "volup" ? 10 : -10)))
+            showToast("Ses %\(volume)")
+        case "shuffle":
+            lastSettingsChangeDate = now
+            shuffle.toggle()
+            showToast(shuffle ? "Karıştır açık" : "Karıştır kapalı")
+        case "repeat":
+            lastSettingsChangeDate = now
+            if mediaSource == "Spotify" {
+                repeatMode = repeatMode == "off" ? "all" : "off"
+            } else {
+                repeatMode = repeatMode == "off" ? "all" : (repeatMode == "all" ? "one" : "off")
+            }
+            showToast(repeatMode == "off" ? "Tekrar kapalı" : (repeatMode == "one" ? "Parçayı tekrarla" : "Tümünü tekrarla"))
         default:
             break
         }
 
-        guard let request = bridgeRequest(path: "/control/\(cmd)") else { return }
+        sendToBridge("/control/\(cmd)")
+    }
+
+    func showToast(_ text: String) {
+        toastToken += 1
+        let token = toastToken
+        withAnimation(.easeOut(duration: 0.18)) {
+            toastText = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            guard let self = self, self.toastToken == token else { return }
+            withAnimation(.easeIn(duration: 0.3)) {
+                self.toastText = nil
+            }
+        }
+    }
+
+    private func sendToBridge(_ path: String) {
+        guard let request = bridgeRequest(path: path) else { return }
         noCacheSession.dataTask(with: request).resume()
     }
+
+    // MARK: Bridge polling
 
     func fetchFromBridge() {
         guard !isFetchingNowPlaying,
@@ -229,79 +488,96 @@ final class SaverMusicManager: ObservableObject {
 
             DispatchQueue.main.async {
                 self.isFetchingNowPlaying = false
-                guard let json = json else {
-                    self.bridgeConnected = false
-                    return
-                }
-                self.bridgeConnected = true
-                self.bridgeLastUpdate = Date()
-
-                let t = (json["title"] as? String) ?? ""
-                guard !t.isEmpty else {
-                    self.clearCurrentTrack()
-                    return
-                }
-
-                let a = (json["artist"] as? String) ?? ""
-                let alb = (json["album"] as? String) ?? ""
-                let playing = (json["playing"] as? Bool) ?? false
-                let rawPosition = (json["position"] as? Double) ?? 0
-                let rawDuration = (json["duration"] as? Double) ?? 1
-                let dur = rawDuration.isFinite ? max(rawDuration, 1) : 1
-                let rawTimestamp = (json["timestamp"] as? Double) ?? 0
-                let ts = rawTimestamp.isFinite ? rawTimestamp : 0
-                let rawPos = rawPosition.isFinite ? max(0, min(dur, rawPosition)) : 0
-                let reportedArtKey = (json["artKey"] as? String) ?? ""
-                let artKey = reportedArtKey.isEmpty ? "\(t)||\(a)||\(alb)" : reportedArtKey
-                let artReadyKey = (json["artReadyKey"] as? String) ?? ""
-                self.mediaSource = (json["source"] as? String) ?? ""
-
-                let transitDelay = ts > 0 ? max(0, min(0.25, Date().timeIntervalSince1970 - ts)) : 0.0
-                let exactPos = playing ? min(dur, rawPos + transitDelay) : rawPos
-
-                if artKey != self.currentTrackKey {
-                    self.lyricsTask?.cancel()
-                    self.lyricsTask = nil
-                    self.currentTrackKey = artKey
-                    self.loadedArtKey = ""
-                    self.isFetchingArt = false
-                    self.artRequestSeq += 1
-                    self.controlFrames = self.controlFrames.filter { !$0.key.hasPrefix("lyric_") }
-                    withAnimation(.easeInOut(duration: 0.3)) {
-                        self.artwork = nil
-                    }
-                    self.lyrics = []
-                    self.activeLineIndex = 0
-                    self.isLyricsLoading = true
-                    self.lyricsRequestFailed = false
-                    if let cachedArtwork = self.readArtworkCache(expectedKey: artKey) {
-                        self.loadedArtKey = artKey
-                        self.artwork = cachedArtwork
-                    }
-                    self.fetchLyrics(title: t, artist: a, duration: dur, trackKey: artKey)
-                }
-
-                self.title = t
-                self.artist = a
-                self.album = alb
-                self.duration = dur
-
-                if Date().timeIntervalSince(self.lastActionDate) > 0.55 {
-                    let wasPlaying = self.isPlaying
-                    self.isPlaying = playing
-                    if !playing || !wasPlaying || abs(exactPos - self.position) > 0.08 {
-                        self.syncedPosition = exactPos
-                        self.lastSyncDate = Date()
-                        self.position = exactPos
-                    }
-                    self.updateActiveLine(for: self.position)
-                }
-
-                if !artReadyKey.isEmpty && artReadyKey == self.currentTrackKey && self.loadedArtKey != artReadyKey && !self.isFetchingArt {
-                    self.fetchArtworkFromBridge(expectedKey: artReadyKey)
-                }
+                self.applyBridgeState(json)
             }
         }.resume()
+    }
+
+    private func applyBridgeState(_ json: [String: Any]?) {
+        guard let json = json else {
+            bridgeConnected = false
+            return
+        }
+        bridgeConnected = true
+        bridgeLastUpdate = Date()
+
+        let t = (json["title"] as? String) ?? ""
+        guard !t.isEmpty else {
+            clearCurrentTrack()
+            return
+        }
+
+        let a = (json["artist"] as? String) ?? ""
+        let alb = (json["album"] as? String) ?? ""
+        let playing = (json["playing"] as? Bool) ?? false
+        let rawPosition = (json["position"] as? Double) ?? 0
+        let rawDuration = (json["duration"] as? Double) ?? 1
+        let dur = rawDuration.isFinite ? max(rawDuration, 1) : 1
+        let rawTimestamp = (json["timestamp"] as? Double) ?? 0
+        let ts = rawTimestamp.isFinite ? rawTimestamp : 0
+        let rawPos = rawPosition.isFinite ? max(0, min(dur, rawPosition)) : 0
+        let reportedArtKey = (json["artKey"] as? String) ?? ""
+        let artKey = reportedArtKey.isEmpty ? "\(t)||\(a)||\(alb)" : reportedArtKey
+        let artReadyKey = (json["artReadyKey"] as? String) ?? ""
+        let source = (json["source"] as? String) ?? ""
+        if mediaSource != source { mediaSource = source }
+
+        if Date().timeIntervalSince(lastSettingsChangeDate) > 1.5 {
+            let reportedVolume = (json["volume"] as? Int) ?? -1
+            if volume != reportedVolume { volume = reportedVolume }
+            let reportedShuffle = (json["shuffle"] as? Bool) ?? false
+            if shuffle != reportedShuffle { shuffle = reportedShuffle }
+            let reportedRepeat = (json["repeat"] as? String) ?? "off"
+            if repeatMode != reportedRepeat { repeatMode = reportedRepeat }
+        }
+
+        let transitDelay = ts > 0 ? max(0, min(0.25, Date().timeIntervalSince1970 - ts)) : 0.0
+        let exactPos = playing ? min(dur, rawPos + transitDelay) : rawPos
+
+        if artKey != currentTrackKey {
+            lyricsTask?.cancel()
+            lyricsTask = nil
+            currentTrackKey = artKey
+            loadedArtKey = ""
+            isFetchingArt = false
+            artRequestSeq += 1
+            controlFrames = controlFrames.filter { !$0.key.hasPrefix("lyric_") }
+            withAnimation(.easeInOut(duration: 0.3)) {
+                artwork = nil
+            }
+            lyrics = []
+            activeLineIndex = 0
+            isLyricsLoading = true
+            lyricsRequestFailed = false
+            isInstrumental = false
+            if let cachedArtwork = readArtworkCache(expectedKey: artKey) {
+                loadedArtKey = artKey
+                setArtwork(cachedArtwork, animated: false)
+            } else {
+                updateAccent(for: nil)
+            }
+            fetchLyrics(title: t, artist: a, duration: dur, trackKey: artKey)
+        }
+
+        if title != t { title = t }
+        if artist != a { artist = a }
+        if album != alb { album = alb }
+        if duration != dur { duration = dur }
+
+        if Date().timeIntervalSince(lastActionDate) > 0.55 {
+            let wasPlaying = isPlaying
+            if isPlaying != playing { isPlaying = playing }
+            if !playing || !wasPlaying || abs(exactPos - position) > 0.08 {
+                syncedPosition = exactPos
+                lastSyncDate = Date()
+                position = exactPos
+            }
+            updateActiveLine(for: position)
+        }
+
+        if !artReadyKey.isEmpty && artReadyKey == currentTrackKey && loadedArtKey != artReadyKey && !isFetchingArt {
+            fetchArtworkFromBridge(expectedKey: artReadyKey)
+        }
     }
 
     private func bridgeRequest(path: String) -> URLRequest? {
@@ -318,8 +594,8 @@ final class SaverMusicManager: ObservableObject {
 
     private func clearCurrentTrack() {
         guard !currentTrackKey.isEmpty
-                || title != "Müzik Bekleniyor"
-                || artist != "Apple Music veya Spotify"
+                || title != Self.idleTitle
+                || artist != Self.idleArtist
                 || !album.isEmpty
                 || artwork != nil
                 || !lyrics.isEmpty
@@ -333,22 +609,81 @@ final class SaverMusicManager: ObservableObject {
         isFetchingArt = false
         artRequestSeq += 1
         controlFrames = controlFrames.filter { !$0.key.hasPrefix("lyric_") }
-        title = "Müzik Bekleniyor"
-        artist = "Apple Music veya Spotify"
+        title = Self.idleTitle
+        artist = Self.idleArtist
         album = ""
         withAnimation(.easeInOut(duration: 0.3)) {
             artwork = nil
         }
+        updateAccent(for: nil)
         lyrics = []
         activeLineIndex = 0
         isLyricsLoading = false
         lyricsRequestFailed = false
+        isInstrumental = false
         isPlaying = false
         position = 0
         syncedPosition = 0
         duration = 1
         lastSyncDate = Date()
         mediaSource = ""
+        volume = -1
+    }
+
+    // MARK: Artwork
+
+    private func setArtwork(_ image: NSImage, animated: Bool) {
+        if animated {
+            withAnimation(.easeInOut(duration: 0.3)) { artwork = image }
+        } else {
+            artwork = image
+        }
+        updateAccent(for: image)
+    }
+
+    private func updateAccent(for image: NSImage?) {
+        guard let image = image,
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            if accentColor != .white {
+                withAnimation(.easeInOut(duration: 0.6)) { accentColor = .white }
+            }
+            return
+        }
+        let key = currentTrackKey
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let color = Self.accentColor(of: cgImage)
+            DispatchQueue.main.async {
+                guard let self = self, self.currentTrackKey == key else { return }
+                withAnimation(.easeInOut(duration: 0.6)) { self.accentColor = color }
+            }
+        }
+    }
+
+    private static func accentColor(of cgImage: CGImage) -> Color {
+        let input = CIImage(cgImage: cgImage)
+        guard let filter = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: input,
+            kCIInputExtentKey: CIVector(cgRect: input.extent)
+        ]), let output = filter.outputImage else { return .white }
+
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = CIContext(options: [.workingColorSpace: NSNull()])
+        context.render(output, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
+
+        let color = NSColor(
+            srgbRed: CGFloat(pixel[0]) / 255,
+            green: CGFloat(pixel[1]) / 255,
+            blue: CGFloat(pixel[2]) / 255,
+            alpha: 1
+        )
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        color.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        guard saturation > 0.12 else { return .white }
+        return Color(
+            hue: Double(hue),
+            saturation: Double(min(0.72, max(0.35, saturation * 1.4))),
+            brightness: Double(max(0.86, min(1, brightness * 1.7)))
+        )
     }
 
     private func artworkCacheURL(for key: String) -> URL? {
@@ -362,7 +697,9 @@ final class SaverMusicManager: ObservableObject {
         let directory = base.appendingPathComponent("MusicLock", isDirectory: true)
             .appendingPathComponent("Artwork", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appendingPathComponent(encoded).appendingPathExtension("data")
+        // Very long keys would exceed the file name limit; fall back to a hash in that case.
+        let name = encoded.count > 200 ? String(encoded.prefix(120)) + "-\(UInt(bitPattern: key.hashValue))" : encoded
+        return directory.appendingPathComponent(name).appendingPathExtension("data")
     }
 
     private func readArtworkCache(expectedKey: String) -> NSImage? {
@@ -374,14 +711,11 @@ final class SaverMusicManager: ObservableObject {
         return image
     }
 
-    private func writeArtworkCache(img: NSImage, key: String) {
-        guard let tiff = img.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.88]),
-              let url = artworkCacheURL(for: key) else {
-            return
+    private func writeArtworkCache(data: Data, key: String) {
+        guard let url = artworkCacheURL(for: key) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            try? data.write(to: url, options: .atomic)
         }
-        try? data.write(to: url, options: .atomic)
     }
 
     private func fetchArtworkFromBridge(expectedKey: String) {
@@ -418,97 +752,182 @@ final class SaverMusicManager: ObservableObject {
                 guard let data = data, !data.isEmpty, let img = NSImage(data: data) else { return }
 
                 self.loadedArtKey = expectedKey
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    self.artwork = img
-                }
-                self.writeArtworkCache(img: img, key: expectedKey)
+                self.setArtwork(img, animated: true)
+                self.writeArtworkCache(data: data, key: expectedKey)
             }
         }.resume()
+    }
+
+    // MARK: Lyrics
+
+    private enum LyricsLookup {
+        case found([String: Any])
+        case notFound
+        case failed
+    }
+
+    private struct LyricsResult {
+        var lines: [LyricLine]
+        var instrumental: Bool
     }
 
     private func fetchLyrics(title: String, artist: String, duration: Double, trackKey: String) {
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         if let cached = readLyricsCache(title: title, artist: cleanArtist, duration: duration) {
-            DispatchQueue.main.async {
-                guard self.currentTrackKey == trackKey else { return }
-                self.lyrics = cached.lines
-                self.activeLineIndex = 0
-                self.isLyricsLoading = false
-                self.lyricsRequestFailed = false
-                self.updateActiveLine(for: self.position)
-            }
+            finishLyrics(cached, failed: false, trackKey: trackKey)
             return
         }
 
-        var comp = URLComponents(string: "https://lrclib.net/api/get")!
-        comp.queryItems = [
+        let searchTitle = Self.cleanedTitle(title)
+        let searchArtist = Self.primaryArtist(cleanArtist)
+
+        var getComponents = URLComponents(string: "https://lrclib.net/api/get")!
+        getComponents.queryItems = [
             URLQueryItem(name: "track_name", value: title),
             URLQueryItem(name: "artist_name", value: cleanArtist),
-            URLQueryItem(name: "duration", value: String(Int(duration)))
+            URLQueryItem(name: "duration", value: String(Int(duration.rounded())))
         ]
-        guard let url = comp.url else {
-            isLyricsLoading = false
+        var searchComponents = URLComponents(string: "https://lrclib.net/api/search")!
+        searchComponents.queryItems = [
+            URLQueryItem(name: "track_name", value: searchTitle),
+            URLQueryItem(name: "artist_name", value: searchArtist)
+        ]
+        guard let getURL = getComponents.url, let searchURL = searchComponents.url else {
+            finishLyrics(LyricsResult(lines: [], instrumental: false), failed: true, trackKey: trackKey)
             return
         }
+
+        lyricsRequest(getURL, trackKey: trackKey) { [weak self] lookup in
+            guard let self = self else { return }
+            if case .found(let json) = lookup {
+                let result = self.parseLyrics(json)
+                if !result.lines.isEmpty || result.instrumental {
+                    self.writeLyricsCache(title: title, artist: cleanArtist, duration: duration, result: result)
+                    self.finishLyrics(result, failed: false, trackKey: trackKey)
+                    return
+                }
+            }
+
+            // Exact lookup failed or had no lyrics: search with a cleaned-up title
+            // ("Song - Remastered 2011" → "Song") and pick the closest duration.
+            self.lyricsRequest(searchURL, trackKey: trackKey) { [weak self] searchLookup in
+                guard let self = self else { return }
+                switch searchLookup {
+                case .found(let json):
+                    let candidates = (json["results"] as? [[String: Any]]) ?? []
+                    let result = self.bestSearchMatch(candidates, duration: duration)
+                        .map(self.parseLyrics) ?? LyricsResult(lines: [], instrumental: false)
+                    self.writeLyricsCache(title: title, artist: cleanArtist, duration: duration, result: result)
+                    self.finishLyrics(result, failed: false, trackKey: trackKey)
+                case .notFound:
+                    let empty = LyricsResult(lines: [], instrumental: false)
+                    self.writeLyricsCache(title: title, artist: cleanArtist, duration: duration, result: empty)
+                    self.finishLyrics(empty, failed: false, trackKey: trackKey)
+                case .failed:
+                    // Not cached, so the next time this track plays the lookup is retried.
+                    self.finishLyrics(LyricsResult(lines: [], instrumental: false), failed: true, trackKey: trackKey)
+                }
+            }
+        }
+    }
+
+    private func lyricsRequest(_ url: URL, trackKey: String, completion: @escaping (LyricsLookup) -> Void) {
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
-        req.setValue("MusicLockSaver/6.6", forHTTPHeaderField: "User-Agent")
+        req.setValue("MusicLockSaver/1.4.0 (https://github.com/kayametehan/homebrew-musiclock)", forHTTPHeaderField: "User-Agent")
 
-        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
-            var lines: [LyricLine] = []
-
+        let task = URLSession.shared.dataTask(with: req) { data, response, error in
             let statusCode = (response as? HTTPURLResponse)?.statusCode
-            let hasSuccessfulStatus = statusCode.map { (200..<300).contains($0) } ?? false
-            var requestFailed = error != nil
-                || statusCode == nil
-                || (!hasSuccessfulStatus && statusCode != 404)
-            let json = data.flatMap { payload -> [String: Any]? in
-                guard hasSuccessfulStatus else { return nil }
-                return try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
-            }
-
-            if hasSuccessfulStatus && json == nil {
-                requestFailed = true
-            }
-
-            if let json = json {
-                if let synced = json["syncedLyrics"] as? String, !synced.isEmpty {
-                    lines = self.parseLRC(synced)
-                } else if let plain = json["plainLyrics"] as? String, !plain.isEmpty {
-                    lines = plain.components(separatedBy: .newlines)
-                        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                        .map { LyricLine(time: 0, text: $0, isSynchronized: false) }
-                }
-                self.writeLyricsCache(
-                    title: title,
-                    artist: artist,
-                    duration: duration,
-                    lines: lines,
-                    requestFailed: requestFailed
-                )
+            let lookup: LyricsLookup
+            if error != nil || statusCode == nil {
+                lookup = .failed
             } else if statusCode == 404 {
-                self.writeLyricsCache(
-                    title: title,
-                    artist: artist,
-                    duration: duration,
-                    lines: [],
-                    requestFailed: false
-                )
+                lookup = .notFound
+            } else if let statusCode = statusCode, (200..<300).contains(statusCode), let data = data,
+                      let object = try? JSONSerialization.jsonObject(with: data) {
+                if let dict = object as? [String: Any] {
+                    lookup = .found(dict)
+                } else if let array = object as? [[String: Any]] {
+                    lookup = array.isEmpty ? .notFound : .found(["results": array])
+                } else {
+                    lookup = .failed
+                }
+            } else {
+                lookup = .failed
             }
-
             DispatchQueue.main.async {
                 guard self.currentTrackKey == trackKey else { return }
-                self.lyricsTask = nil
-                self.lyrics = lines
-                self.activeLineIndex = 0
-                self.isLyricsLoading = false
-                self.lyricsRequestFailed = requestFailed
-                self.updateActiveLine(for: self.position)
+                completion(lookup)
             }
         }
         lyricsTask = task
         task.resume()
+    }
+
+    private func bestSearchMatch(_ candidates: [[String: Any]], duration: Double) -> [String: Any]? {
+        let closeEnough = candidates.filter { candidate in
+            guard duration > 1, let candidateDuration = candidate["duration"] as? Double else { return true }
+            return abs(candidateDuration - duration) <= 5
+        }
+        func hasText(_ candidate: [String: Any], _ key: String) -> Bool {
+            !((candidate[key] as? String) ?? "").isEmpty
+        }
+        return closeEnough.first(where: { hasText($0, "syncedLyrics") })
+            ?? closeEnough.first(where: { hasText($0, "plainLyrics") })
+            ?? closeEnough.first(where: { ($0["instrumental"] as? Bool) == true })
+    }
+
+    private func parseLyrics(_ json: [String: Any]) -> LyricsResult {
+        if let synced = json["syncedLyrics"] as? String, !synced.isEmpty {
+            let lines = parseLRC(synced)
+            if !lines.isEmpty { return LyricsResult(lines: lines, instrumental: false) }
+        }
+        if let plain = json["plainLyrics"] as? String, !plain.isEmpty {
+            let lines = plain.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .map { LyricLine(time: 0, text: $0, isSynchronized: false) }
+            return LyricsResult(lines: lines, instrumental: false)
+        }
+        return LyricsResult(lines: [], instrumental: (json["instrumental"] as? Bool) ?? false)
+    }
+
+    private func finishLyrics(_ result: LyricsResult, failed: Bool, trackKey: String) {
+        guard currentTrackKey == trackKey else { return }
+        lyricsTask = nil
+        controlFrames = controlFrames.filter { !$0.key.hasPrefix("lyric_") }
+        lyrics = result.lines
+        isInstrumental = result.instrumental
+        activeLineIndex = 0
+        isLyricsLoading = false
+        lyricsRequestFailed = failed
+        updateActiveLine(for: position)
+    }
+
+    static func cleanedTitle(_ title: String) -> String {
+        var result = title
+        // "Song (feat. X)", "Song [Live]", "Song - Remastered 2011", "Song - Radio Edit"
+        let patterns = [
+            #"\s*[\(\[](feat\.?|ft\.?|with|from|remaster|live|bonus|deluxe|radio|single|album|explicit|clean|mono|stereo|\d{4})[^\)\]]*[\)\]]"#,
+            #"\s+-\s+.*(remaster|version|edit|mix|live|mono|stereo|bonus|deluxe|acoustic|single).*$"#
+        ]
+        for pattern in patterns {
+            result = result.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+        }
+        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? title : trimmed
+    }
+
+    static func primaryArtist(_ artist: String) -> String {
+        let separators = [", ", " & ", " feat. ", " feat ", " ft. ", " x ", " X ", " and "]
+        var result = artist
+        for separator in separators {
+            if let range = result.range(of: separator, options: .caseInsensitive) {
+                result = String(result[..<range.lowerBound])
+            }
+        }
+        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? artist : trimmed
     }
 
     private func parseLRC(_ lrc: String) -> [LyricLine] {
@@ -555,18 +974,19 @@ final class SaverMusicManager: ObservableObject {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "=", with: "")
-        return directory.appendingPathComponent(encoded).appendingPathExtension("json")
+        let name = encoded.count > 200 ? String(encoded.prefix(120)) + "-\(UInt(bitPattern: identity.hashValue))" : encoded
+        return directory.appendingPathComponent(name).appendingPathExtension("json")
     }
 
-    private func readLyricsCache(title: String, artist: String, duration: Double) -> (lines: [LyricLine], failed: Bool)? {
+    private func readLyricsCache(title: String, artist: String, duration: Double) -> LyricsResult? {
         guard let url = lyricsCacheURL(title: title, artist: artist, duration: duration),
               let data = try? Data(contentsOf: url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let savedAt = json["savedAt"] as? Double,
-              Date().timeIntervalSince1970 - savedAt < 7 * 24 * 60 * 60,
               let entries = json["lines"] as? [[String: Any]] else {
             return nil
         }
+        if (json["failed"] as? Bool) == true { return nil }
 
         let lines = entries.compactMap { entry -> LyricLine? in
             guard let text = entry["text"] as? String,
@@ -575,19 +995,24 @@ final class SaverMusicManager: ObservableObject {
             let synchronized = (entry["synchronized"] as? Bool) ?? false
             return LyricLine(time: time, text: text, isSynchronized: synchronized)
         }
-        let failed = (json["failed"] as? Bool) ?? false
-        return (lines, failed)
+        let instrumental = (json["instrumental"] as? Bool) ?? false
+        // Found lyrics stay cached for 30 days; "not found" is retried after a day because
+        // LRCLIB is community-maintained and gains new lyrics constantly.
+        let maxAge: TimeInterval = (lines.isEmpty && !instrumental) ? 24 * 60 * 60 : 30 * 24 * 60 * 60
+        guard Date().timeIntervalSince1970 - savedAt < maxAge else { return nil }
+        return LyricsResult(lines: lines, instrumental: instrumental)
     }
 
-    private func writeLyricsCache(title: String, artist: String, duration: Double, lines: [LyricLine], requestFailed: Bool) {
+    private func writeLyricsCache(title: String, artist: String, duration: Double, result: LyricsResult) {
         guard let url = lyricsCacheURL(title: title, artist: artist, duration: duration) else { return }
-        let entries: [[String: Any]] = lines.map {
+        let entries: [[String: Any]] = result.lines.map {
             ["time": $0.time, "text": $0.text, "synchronized": $0.isSynchronized]
         }
         let json: [String: Any] = [
             "savedAt": Date().timeIntervalSince1970,
             "lines": entries,
-            "failed": requestFailed
+            "failed": false,
+            "instrumental": result.instrumental
         ]
         if let data = try? JSONSerialization.data(withJSONObject: json) {
             try? data.write(to: url, options: .atomic)
@@ -602,7 +1027,8 @@ final class SaverMusicManager: ObservableObject {
             }
             return
         }
-        let idx = lyrics.lastIndex(where: { $0.time <= t - 0.12 }) ?? 0
+        let adjusted = t + prefs.lyricsOffset
+        let idx = lyrics.lastIndex(where: { $0.time <= adjusted - 0.12 }) ?? 0
         if activeLineIndex != idx {
             withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
                 activeLineIndex = idx
@@ -611,8 +1037,11 @@ final class SaverMusicManager: ObservableObject {
     }
 }
 
+// MARK: - Small views
+
 struct LiveEqualizerView: View {
     let isPlaying: Bool
+    var color: Color = .white
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.14)) { context in
@@ -622,7 +1051,7 @@ struct LiveEqualizerView: View {
                     let wave = abs(sin(t * (3.6 + Double(idx) * 1.1) + Double(idx) * 1.4))
                     let barHeight: CGFloat = isPlaying ? (4 + CGFloat(wave) * 10) : 4
                     Capsule()
-                        .fill(Color.white.opacity(isPlaying ? 0.85 : 0.35))
+                        .fill(color.opacity(isPlaying ? 0.9 : 0.35))
                         .frame(width: 2.5, height: barHeight)
                         .animation(.easeInOut(duration: 0.14), value: barHeight)
                 }
@@ -682,6 +1111,55 @@ struct VinylDiscView: View {
     }
 }
 
+struct ClockView: View {
+    let use24Hour: Bool
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "tr_TR")
+        formatter.setLocalizedDateFormatFromTemplate("EEEEdMMMM")
+        return formatter
+    }()
+
+    private static let time24: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private static let time12: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "h:mm"
+        return formatter
+    }()
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(spacing: 2) {
+                Text((use24Hour ? Self.time24 : Self.time12).string(from: context.date))
+                    .font(.system(size: 42, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.92))
+                Text(Self.dateFormatter.string(from: context.date))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .shadow(color: .black.opacity(0.35), radius: 10)
+        }
+    }
+}
+
+private func hitFrame(_ id: String, inset: CGFloat = 0, dy: CGFloat? = nil) -> some View {
+    GeometryReader { g in
+        Color.clear.preference(
+            key: ControlFramePreferenceKey.self,
+            value: [id: g.frame(in: .named("SaverRoot")).insetBy(dx: inset, dy: dy ?? inset)]
+        )
+    }
+}
+
 struct TransportControlsView: View {
     @ObservedObject var player: SaverMusicManager
     let width: CGFloat
@@ -699,6 +1177,7 @@ struct TransportControlsView: View {
             transportBtn(id: "forward", systemName: "goforward.10", iconSize: 16, isPrimary: false)
         }
         .frame(width: width)
+        .opacity(player.controlsVisible ? 1 : 0)
     }
 
     @ViewBuilder
@@ -720,14 +1199,69 @@ struct TransportControlsView: View {
                     .fill(Color.white.opacity(isPressed ? pressFill : (isHovered ? hoverFill : baseFill)))
             )
             .scaleEffect(isPressed ? 0.88 : (isHovered ? 1.12 : 1.0))
-            .background(
-                GeometryReader { g in
-                    Color.clear.preference(
-                        key: ControlFramePreferenceKey.self,
-                        value: [id: g.frame(in: .named("SaverRoot")).insetBy(dx: -6, dy: -6)]
-                    )
-                }
+            .background(hitFrame(id, inset: -6))
+    }
+}
+
+struct SecondaryControlsView: View {
+    @ObservedObject var player: SaverMusicManager
+    let width: CGFloat
+
+    var body: some View {
+        HStack(spacing: 8) {
+            toggleButton(id: "shuffle", systemName: "shuffle", isOn: player.shuffle)
+            Spacer(minLength: 4)
+            if player.volume >= 0 {
+                toggleButton(id: "voldown", systemName: "speaker.fill", isOn: false)
+                volumeBar(width: max(60, min(150, width * 0.38)))
+                toggleButton(id: "volup", systemName: "speaker.wave.3.fill", isOn: false)
+            }
+            Spacer(minLength: 4)
+            toggleButton(
+                id: "repeat",
+                systemName: player.repeatMode == "one" ? "repeat.1" : "repeat",
+                isOn: player.repeatMode != "off"
             )
+        }
+        .frame(width: width, height: 30)
+        .opacity(player.controlsVisible ? 1 : 0)
+    }
+
+    @ViewBuilder
+    private func toggleButton(id: String, systemName: String, isOn: Bool) -> some View {
+        let isHovered = player.hoveredControl == id
+        let isPressed = player.pressedControl == id
+        ZStack(alignment: .bottom) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isOn ? player.accentColor : .white.opacity(isHovered ? 0.92 : 0.55))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.white.opacity(isPressed ? 0.24 : (isHovered ? 0.12 : 0))))
+            if isOn {
+                Circle()
+                    .fill(player.accentColor)
+                    .frame(width: 3.5, height: 3.5)
+                    .offset(y: 3)
+            }
+        }
+        .scaleEffect(isPressed ? 0.88 : (isHovered ? 1.1 : 1.0))
+        .background(hitFrame(id, inset: -4))
+    }
+
+    @ViewBuilder
+    private func volumeBar(width: CGFloat) -> some View {
+        let isHovered = player.hoveredControl == "volumeBar"
+        let level = CGFloat(max(0, min(100, player.volume))) / 100
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(.white.opacity(isHovered ? 0.26 : 0.16))
+            Capsule()
+                .fill(.white.opacity(isHovered ? 0.95 : 0.7))
+                .frame(width: width * level)
+        }
+        .frame(width: width, height: isHovered ? 6 : 4)
+        .animation(.easeOut(duration: 0.15), value: player.volume)
+        .background(hitFrame("volumeBar", inset: 0, dy: -10))
     }
 }
 
@@ -735,28 +1269,14 @@ struct ThemePillButton: View {
     @ObservedObject var player: SaverMusicManager
 
     var body: some View {
-        let mode = (player.themeIndex % 5 + 5) % 5
-        let icon = mode == 0
-            ? "square.split.2x1"
-            : (mode == 1
-                ? "opticaldisc"
-                : (mode == 2
-                    ? "rectangle.portrait"
-                    : (mode == 3 ? "sparkles" : "text.alignleft")))
-        let label = mode == 0
-            ? "Klasik"
-            : (mode == 1
-                ? "Plak"
-                : (mode == 2
-                    ? "Poster"
-                    : (mode == 3 ? "Aurora" : "Minimal")))
+        let mode = SaverTheme.normalized(player.themeIndex)
         let isHovered = player.hoveredControl == "theme"
         let isPressed = player.pressedControl == "theme"
 
         HStack(spacing: 8) {
-            Image(systemName: icon)
+            Image(systemName: SaverTheme.icons[mode])
                 .font(.system(size: 13, weight: .semibold))
-            Text(label)
+            Text(SaverTheme.names[mode])
                 .font(.system(size: 13, weight: .semibold))
         }
         .foregroundStyle(.white.opacity(isHovered ? 1.0 : 0.72))
@@ -767,16 +1287,12 @@ struct ThemePillButton: View {
                 .fill(Color.white.opacity(isPressed ? 0.28 : (isHovered ? 0.18 : 0.10)))
         )
         .scaleEffect(isPressed ? 0.94 : (isHovered ? 1.05 : 1.0))
-        .background(
-            GeometryReader { g in
-                Color.clear.preference(
-                    key: ControlFramePreferenceKey.self,
-                    value: ["theme": g.frame(in: .named("SaverRoot"))]
-                )
-            }
-        )
+        .background(hitFrame("theme"))
+        .opacity(player.controlsVisible ? 1 : 0)
     }
 }
+
+// MARK: - Main view
 
 struct SaverMusicView: View {
     @ObservedObject var player: SaverMusicManager
@@ -785,7 +1301,7 @@ struct SaverMusicView: View {
     var body: some View {
         GeometryReader { geo in
             let isCompact = geo.size.width < 850
-            let mode = (player.themeIndex % 5 + 5) % 5
+            let mode = SaverTheme.normalized(player.themeIndex)
 
             ZStack {
                 Color.black
@@ -834,51 +1350,43 @@ struct SaverMusicView: View {
                     }
                     .padding()
                 } else {
-                    Group {
-                        if mode == 2 || isCompact {
-                            posterModeView(geo: geo)
-                        } else if mode == 1 {
-                            vinylModeView(geo: geo)
-                        } else if mode == 3 {
-                            auroraModeView(geo: geo)
-                        } else if mode == 4 {
-                            minimalModeView(geo: geo)
-                        } else {
-                            classicModeView(geo: geo)
-                        }
-                    }
-                    .padding(.top, geo.size.height * 0.21)
-                    .padding(.bottom, geo.size.height * 0.16)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-
-                    VStack {
-                        HStack {
-                            ThemePillButton(player: player)
-                            Spacer()
-                            if isPreview == false {
-                                HStack(spacing: 7) {
-                                    Circle()
-                                        .fill(player.bridgeConnected ? Color.green.opacity(0.82) : Color.red.opacity(0.82))
-                                        .frame(width: 7, height: 7)
-                                    Text(player.bridgeConnected ? "Bağlı" : "Bağlantı yok")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.58))
-                                    if !player.mediaSource.isEmpty {
-                                        Text(player.mediaSource)
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(.white.opacity(0.42))
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(Color.white.opacity(0.08)))
+                    ZStack {
+                        Group {
+                            if mode == 2 || isCompact {
+                                posterModeView(geo: geo)
+                            } else if mode == 1 {
+                                vinylModeView(geo: geo)
+                            } else if mode == 3 {
+                                auroraModeView(geo: geo)
+                            } else if mode == 4 {
+                                minimalModeView(geo: geo)
+                            } else {
+                                classicModeView(geo: geo)
                             }
                         }
-                        Spacer()
+                        .padding(.top, geo.size.height * 0.21)
+                        .padding(.bottom, geo.size.height * 0.16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+
+                        topBar
+                            .padding(.top, 56)
+                            .padding(.horizontal, 44)
+                            .frame(maxHeight: .infinity, alignment: .top)
+
+                        if let toast = player.toastText {
+                            Text(toast)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(Capsule().fill(Color.black.opacity(0.45)))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+                                .padding(.bottom, geo.size.height * 0.07)
+                                .frame(maxHeight: .infinity, alignment: .bottom)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        }
                     }
-                    .padding(.top, 56)
-                    .padding(.leading, 44)
-                    .padding(.trailing, 44)
+                    .offset(player.driftOffset)
                 }
             }
             .coordinateSpace(name: "SaverRoot")
@@ -890,6 +1398,48 @@ struct SaverMusicView: View {
             withAnimation(.easeInOut(duration: 14).repeatForever(autoreverses: true)) {
                 player.ambientBreath = true
             }
+        }
+    }
+
+    private var topBar: some View {
+        ZStack(alignment: .top) {
+            HStack(alignment: .top) {
+                ThemePillButton(player: player)
+                Spacer()
+                statusPill
+            }
+            if player.prefs.showClock {
+                ClockView(use24Hour: player.prefs.use24Hour)
+                    .offset(y: -10)
+            }
+        }
+    }
+
+    private var statusPill: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(player.bridgeConnected ? Color.green.opacity(0.82) : Color.red.opacity(0.82))
+                .frame(width: 7, height: 7)
+            Text(player.bridgeConnected ? "Bağlı" : "Bağlantı yok")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.58))
+            if !player.mediaSource.isEmpty {
+                Text(player.mediaSource)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.42))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Capsule().fill(Color.white.opacity(0.08)))
+        .opacity(player.controlsVisible || !player.bridgeConnected ? 1 : 0)
+    }
+
+    @ViewBuilder
+    private func controlsBlock(width: CGFloat) -> some View {
+        TransportControlsView(player: player, width: width)
+        if player.prefs.showSecondaryControls && !player.title.isEmpty && player.mediaSource != "" {
+            SecondaryControlsView(player: player, width: width)
         }
     }
 
@@ -913,7 +1463,7 @@ struct SaverMusicView: View {
 
     @ViewBuilder
     private func posterModeView(geo: GeometryProxy) -> some View {
-        let artSize = min(260, geo.size.height * 0.27)
+        let artSize = min(260, geo.size.height * 0.25)
         let barWidth = artSize + 50
         VStack(spacing: 12) {
             artworkTile(size: artSize, cornerRadius: 20)
@@ -937,7 +1487,7 @@ struct SaverMusicView: View {
 
             progressBar(width: barWidth)
 
-            TransportControlsView(player: player, width: barWidth)
+            controlsBlock(width: barWidth)
 
             posterLyricsPanel(width: min(640, geo.size.width * 0.6))
         }
@@ -949,7 +1499,7 @@ struct SaverMusicView: View {
         ZStack {
             LinearGradient(
                 colors: [
-                    .cyan.opacity(0.12),
+                    player.accentColor.opacity(0.16),
                     .blue.opacity(0.08),
                     .purple.opacity(0.14),
                     .clear
@@ -973,10 +1523,10 @@ struct SaverMusicView: View {
                             .foregroundStyle(.white.opacity(0.68))
                             .lineLimit(1)
                     }
-                    .frame(width: artSize)
+                    .frame(width: artSize, alignment: .leading)
 
                     progressBar(width: artSize)
-                    TransportControlsView(player: player, width: artSize)
+                    controlsBlock(width: artSize)
                 }
 
                 lyricsColumn(geo: geo)
@@ -990,7 +1540,7 @@ struct SaverMusicView: View {
     @ViewBuilder
     private func minimalModeView(geo: GeometryProxy) -> some View {
         let barWidth = min(520, geo.size.width * 0.62)
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 20) {
             Text(player.title)
                 .font(.system(size: min(46, geo.size.height * 0.055), weight: .heavy))
                 .foregroundStyle(.white)
@@ -1005,9 +1555,17 @@ struct SaverMusicView: View {
             minimalLyricsPanel(width: barWidth)
 
             progressBar(width: barWidth)
-            TransportControlsView(player: player, width: barWidth)
+            controlsBlock(width: barWidth)
         }
         .frame(width: barWidth, alignment: .leading)
+    }
+
+    private var emptyLyricsMessage: String {
+        if player.isLyricsLoading { return "Sözler yükleniyor…" }
+        if player.isInstrumental { return "♪ Enstrümantal" }
+        if player.lyricsRequestFailed { return "Sözlere şu anda ulaşılamıyor" }
+        if player.title == SaverMusicManager.idleTitle { return "Bir parça çaldığında sözler burada görünecek" }
+        return "Bu parça için söz bulunamadı"
     }
 
     @ViewBuilder
@@ -1015,30 +1573,20 @@ struct SaverMusicView: View {
         let indices = visibleLyricIndices(limit: 3)
         VStack(alignment: .leading, spacing: 10) {
             if indices.isEmpty {
-                Text(
-                    player.isLyricsLoading
-                        ? "Sözler yükleniyor…"
-                        : (player.lyricsRequestFailed ? "Sözlere ulaşılamıyor" : "Söz bulunamadı")
-                )
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(.white.opacity(0.48))
+                Text(emptyLyricsMessage)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.48))
             } else {
                 ForEach(indices, id: \.self) { index in
                     let isActive = index == player.activeLineIndex
                     Text(player.lyrics[index].text)
                         .font(.system(size: isActive ? 24 : 17, weight: isActive ? .bold : .medium))
                         .foregroundStyle(.white.opacity(isActive ? 1.0 : 0.38))
+                        .shadow(color: isActive ? player.accentColor.opacity(0.45) : .clear, radius: 12)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                         .animation(.easeInOut(duration: 0.22), value: player.activeLineIndex)
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(
-                                    key: ControlFramePreferenceKey.self,
-                                    value: ["lyric_\(index)": g.frame(in: .named("SaverRoot"))]
-                                )
-                            }
-                        )
+                        .background(hitFrame("lyric_\(index)"))
                 }
             }
         }
@@ -1052,11 +1600,7 @@ struct SaverMusicView: View {
 
         VStack(spacing: 4) {
             if indices.isEmpty {
-                Text(
-                    player.isLyricsLoading
-                        ? "Sözler yükleniyor…"
-                        : (player.lyricsRequestFailed ? "Sözlere şu anda ulaşılamıyor" : "Bu parça için söz bulunamadı")
-                )
+                Text(emptyLyricsMessage)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.white.opacity(0.58))
                     .lineLimit(1)
@@ -1066,19 +1610,13 @@ struct SaverMusicView: View {
                     Text(player.lyrics[index].text)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white.opacity(isActive ? 1.0 : (isSynchronized ? 0.46 : 0.72)))
+                        .shadow(color: isActive && isSynchronized ? player.accentColor.opacity(0.45) : .clear, radius: 10)
                         .multilineTextAlignment(.center)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                         .contentTransition(.opacity)
                         .animation(.easeInOut(duration: 0.22), value: player.lyrics[index].text)
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(
-                                    key: ControlFramePreferenceKey.self,
-                                    value: ["lyric_\(index)": g.frame(in: .named("SaverRoot"))]
-                                )
-                            }
-                        )
+                        .background(hitFrame("lyric_\(index)"))
                 }
             }
         }
@@ -1106,6 +1644,10 @@ struct SaverMusicView: View {
                     .font(.system(size: size * 0.22, weight: .medium))
                     .foregroundStyle(.white.opacity(0.32))
                     .frame(width: size, height: size)
+                    .background(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(Color.white.opacity(0.05))
+                    )
                     .transition(.opacity)
             }
         }
@@ -1149,14 +1691,14 @@ struct SaverMusicView: View {
 
                 if !centered {
                     Spacer(minLength: 4)
-                    LiveEqualizerView(isPlaying: player.isPlaying)
+                    LiveEqualizerView(isPlaying: player.isPlaying, color: player.accentColor)
                 }
             }
             .frame(width: blockWidth)
 
             progressBar(width: blockWidth)
 
-            TransportControlsView(player: player, width: blockWidth)
+            controlsBlock(width: blockWidth)
         }
     }
 
@@ -1174,19 +1716,12 @@ struct SaverMusicView: View {
                         .frame(height: barHeight)
 
                     Capsule()
-                        .fill(.white.opacity(isBarHovered ? 1.0 : 0.90))
+                        .fill(player.accentColor.opacity(isBarHovered ? 1.0 : 0.92))
                         .frame(width: bar.size.width * progress, height: barHeight)
                 }
             }
             .frame(height: 7)
-            .background(
-                GeometryReader { g in
-                    Color.clear.preference(
-                        key: ControlFramePreferenceKey.self,
-                        value: ["progressBar": g.frame(in: .named("SaverRoot")).insetBy(dx: 0, dy: -10)]
-                    )
-                }
-            )
+            .background(hitFrame("progressBar", inset: 0, dy: -10))
 
             HStack {
                 Text(formatTime(player.position))
@@ -1209,11 +1744,7 @@ struct SaverMusicView: View {
 
         VStack(alignment: .leading, spacing: 26) {
             if visibleIndices.isEmpty {
-                Text(
-                    player.isLyricsLoading
-                        ? "Sözler yükleniyor…"
-                        : (player.lyricsRequestFailed ? "Sözlere şu anda ulaşılamıyor" : "Bu parça için söz bulunamadı")
-                )
+                Text(emptyLyricsMessage)
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(.white.opacity(0.58))
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1231,6 +1762,7 @@ struct SaverMusicView: View {
                                     : (isSynchronized ? max(0.12, 0.52 - Double(distance) * 0.13) : 0.78)
                             )
                         )
+                        .shadow(color: isActive ? player.accentColor.opacity(0.5) : .clear, radius: 14)
                         .blur(radius: isSynchronized && !isActive ? min(2.4, Double(distance) * 0.55) : 0)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1238,14 +1770,7 @@ struct SaverMusicView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentTransition(.opacity)
                         .animation(.easeInOut(duration: 0.22), value: player.lyrics[index].text)
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(
-                                    key: ControlFramePreferenceKey.self,
-                                    value: ["lyric_\(index)": g.frame(in: .named("SaverRoot"))]
-                                )
-                            }
-                        )
+                        .background(hitFrame("lyric_\(index)"))
                         .animation(.easeInOut(duration: 0.22), value: player.activeLineIndex)
                 }
             }
@@ -1265,14 +1790,82 @@ struct SaverMusicView: View {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }
         guard seconds < Double(Int.max) else { return "∞" }
         let total = Int(seconds)
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
 
+// MARK: - Settings sheet
+
+final class SaverConfigModel: ObservableObject {
+    @Published var prefs: SaverPreferences
+
+    init(prefs: SaverPreferences) {
+        self.prefs = prefs
+    }
+}
+
+struct SaverConfigView: View {
+    @ObservedObject var model: SaverConfigModel
+    let onFinish: (SaverPreferences?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("MusicLock Ayarları")
+                .font(.title2.bold())
+
+            Picker("Tema", selection: $model.prefs.themeIndex) {
+                ForEach(0..<SaverTheme.count, id: \.self) { index in
+                    Text(SaverTheme.names[index]).tag(index)
+                }
+            }
+
+            Toggle("Saat ve tarihi göster", isOn: $model.prefs.showClock)
+            Toggle("24 saat biçimi", isOn: $model.prefs.use24Hour)
+                .disabled(!model.prefs.showClock)
+                .padding(.leading, 18)
+            Toggle("Ses, karıştır ve tekrar kontrolleri", isOn: $model.prefs.showSecondaryControls)
+            Toggle("Fare hareketsizken kontrolleri gizle", isOn: $model.prefs.autoHideControls)
+            Toggle("Ekran izi koruması (içeriği yavaşça kaydır)", isOn: $model.prefs.burnInProtection)
+
+            Stepper(value: $model.prefs.lyricsOffset, in: -10...10, step: 0.25) {
+                Text("Söz zamanlaması: \(String(format: "%+.2f", model.prefs.lyricsOffset)) sn")
+            }
+
+            Divider()
+
+            Text("Kısayollar: Boşluk oynat/duraklat · ← → 10 sn · N / P parça · ↑ ↓ ses · S karıştır · R tekrar · [ ] söz zamanlaması · 0 sıfırla · T tema")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("İptal") { onFinish(nil) }
+                    .keyboardShortcut(.cancelAction)
+                Button("Kaydet") { onFinish(model.prefs) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 440)
+    }
+}
+
+// MARK: - Screen saver view
+
 @objc(MusicLockSaverView)
 class MusicLockSaverView: ScreenSaverView {
+    private static let liveViews = NSHashTable<MusicLockSaverView>.weakObjects()
+    private static var exitWorkItem: DispatchWorkItem?
+
     private var hostingView: NSHostingView<SaverMusicView>?
     private var manager: SaverMusicManager?
+    private var configWindow: NSWindow?
+    private var isAnimatingSaver = false
+    private var stoppedBySystem = false
 
     override init?(frame: NSRect, isPreview: Bool) {
         super.init(frame: frame, isPreview: isPreview)
@@ -1284,6 +1877,11 @@ class MusicLockSaverView: ScreenSaverView {
         setupView(isPreview: self.isPreview)
     }
 
+    deinit {
+        DistributedNotificationCenter.default().removeObserver(self)
+        manager?.invalidate()
+    }
+
     override var isOpaque: Bool { true }
 
     private func setupView(isPreview: Bool) {
@@ -1293,6 +1891,7 @@ class MusicLockSaverView: ScreenSaverView {
         self.layer?.masksToBounds = false
 
         let mgr = SaverMusicManager()
+        mgr.isPreview = isPreview
         self.manager = mgr
         let host = NSHostingView(rootView: SaverMusicView(player: mgr, isPreview: isPreview))
         host.frame = self.bounds
@@ -1302,37 +1901,92 @@ class MusicLockSaverView: ScreenSaverView {
         host.layer?.masksToBounds = false
         self.addSubview(host)
         self.hostingView = host
+        mgr.hostView = host
+
+        Self.liveViews.add(self)
+
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector: #selector(screenSaverWillStop(_:)), name: Notification.Name("com.apple.screensaver.willstop"), object: nil)
+        center.addObserver(self, selector: #selector(screenSaverDidStop(_:)), name: Notification.Name("com.apple.screensaver.didstop"), object: nil)
+        center.addObserver(self, selector: #selector(screenSaverDidStart(_:)), name: Notification.Name("com.apple.screensaver.didstart"), object: nil)
     }
 
     private func syncActiveState() {
+        guard let manager = manager else { return }
         let active: Bool
-        if let win = self.window {
-            active = win.isVisible && !win.isMiniaturized && !self.isHidden && !self.isPreview
+        if let win = self.window, isAnimatingSaver, !stoppedBySystem, !isPreview {
+            active = win.isVisible && !win.isMiniaturized && !self.isHidden
         } else {
             active = false
         }
-        manager?.isSaverActive = active
-        if !active {
-            manager?.hoveredControl = nil
-            manager?.pressedControl = nil
+        manager.setActive(active)
+    }
+
+    private func deactivate() {
+        stoppedBySystem = true
+        manager?.setActive(false)
+    }
+
+    @objc private func screenSaverWillStop(_ notification: Notification) {
+        deactivate()
+    }
+
+    @objc private func screenSaverDidStop(_ notification: Notification) {
+        deactivate()
+        guard #available(macOS 14.0, *) else { return }
+        // On macOS 14+ legacyScreenSaver is not terminated when the saver ends, so old saver
+        // instances (and their timers and global mouse polling) pile up. Exit the host process
+        // once the saver has stopped, unless it also hosts a System Settings preview.
+        let hostsPreview = Self.liveViews.allObjects.contains { $0.isPreview }
+        guard !hostsPreview else { return }
+        Self.exitWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            let stillStopped = MusicLockSaverView.liveViews.allObjects.allSatisfy { $0.stoppedBySystem || !$0.isAnimatingSaver }
+            if stillStopped { exit(0) }
         }
+        Self.exitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    @objc private func screenSaverDidStart(_ notification: Notification) {
+        Self.exitWorkItem?.cancel()
+        Self.exitWorkItem = nil
     }
 
     override func startAnimation() {
         super.startAnimation()
+        Self.exitWorkItem?.cancel()
+        Self.exitWorkItem = nil
+        isAnimatingSaver = true
+        stoppedBySystem = false
+
+        // Older instances left behind on the same screen must stop reacting to the mouse,
+        // otherwise one click would be handled twice (e.g. play/pause toggling back).
+        if !isPreview {
+            for other in Self.liveViews.allObjects where other !== self && !other.isPreview {
+                if other.window?.screen == nil || other.window?.screen == self.window?.screen {
+                    other.deactivate()
+                }
+            }
+        }
+
+        manager?.applyPreferences(.load())
         syncActiveState()
         manager?.fetchFromBridge()
     }
 
     override func stopAnimation() {
         super.stopAnimation()
-        manager?.isSaverActive = false
-        manager?.hoveredControl = nil
-        manager?.pressedControl = nil
+        isAnimatingSaver = false
+        manager?.setActive(false)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        syncActiveState()
+    }
+
+    override func animateOneFrame() {
         syncActiveState()
     }
 
@@ -1341,27 +1995,62 @@ class MusicLockSaverView: ScreenSaverView {
         syncActiveState()
     }
 
+    // MARK: Configuration sheet
+
+    override var hasConfigureSheet: Bool { true }
+
+    override var configureSheet: NSWindow? {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = SaverConfigView(model: SaverConfigModel(prefs: .load())) { [weak self, weak window] result in
+            if let result = result {
+                result.save()
+                self?.manager?.applyPreferences(result)
+            }
+            guard let window = window else { return }
+            if let parent = window.sheetParent {
+                parent.endSheet(window)
+            } else {
+                window.close()
+            }
+            self?.configWindow = nil
+        }
+        window.contentViewController = NSHostingController(rootView: view)
+        configWindow = window
+        return window
+    }
+
+    // MARK: Keyboard
+
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
+        guard let manager = manager else {
+            super.keyDown(with: event)
+            return
+        }
         let characters = event.charactersIgnoringModifiers ?? ""
         switch event.keyCode {
-        case 49: // Space
-            manager?.triggerControl("playpause")
-        case 123: // Left arrow
-            manager?.triggerControl("rewind")
-        case 124: // Right arrow
-            manager?.triggerControl("forward")
+        case 49: manager.triggerControl("playpause")   // Space
+        case 123: manager.triggerControl("rewind")     // Left arrow
+        case 124: manager.triggerControl("forward")    // Right arrow
+        case 126: manager.triggerControl("volup")      // Up arrow
+        case 125: manager.triggerControl("voldown")    // Down arrow
         default:
             switch characters.lowercased() {
-            case "n":
-                manager?.triggerControl("next")
-            case "p":
-                manager?.triggerControl("prev")
-            case "t":
-                manager?.triggerControl("theme")
-            default:
-                super.keyDown(with: event)
+            case "n": manager.triggerControl("next")
+            case "p": manager.triggerControl("prev")
+            case "t": manager.triggerControl("theme")
+            case "s": manager.triggerControl("shuffle")
+            case "r": manager.triggerControl("repeat")
+            case "[", ",": manager.adjustLyricsOffset(by: -0.25)
+            case "]", ".": manager.adjustLyricsOffset(by: 0.25)
+            case "0": manager.adjustLyricsOffset(by: 0)
+            default: super.keyDown(with: event)
             }
         }
     }

@@ -1,8 +1,52 @@
 import Foundation
 import AppKit
 
+let musicLockVersion = "1.4.0"
+
+enum MediaSource: String {
+    case spotify = "Spotify"
+    case music = "Apple Music"
+
+    var bundleIdentifier: String {
+        switch self {
+        case .spotify: return "com.spotify.client"
+        case .music: return "com.apple.Music"
+        }
+    }
+
+    var scriptName: String {
+        switch self {
+        case .spotify: return "Spotify"
+        case .music: return "Music"
+        }
+    }
+
+    var isRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty
+    }
+}
+
+struct TrackInfo {
+    let source: MediaSource
+    let title: String
+    let artist: String
+    let album: String
+    let playing: Bool
+    let position: Double
+    let duration: Double
+    let artworkURL: String?
+    let volume: Int
+    let shuffle: Bool
+    let repeatMode: String
+}
+
 final class BridgeServer {
     static let shared = BridgeServer()
+
+    /// Fields are separated by ASCII unit separator so titles containing "|" cannot break parsing.
+    private static let fieldSeparator = "\u{1F}"
+    /// AppleScript polling is paused when no client asked for data within this interval.
+    private static let idleTimeout: TimeInterval = 15
 
     private let lock = NSLock()
     private var cachedJSON: Data = #"{"playing":false}"#.data(using: .utf8)!
@@ -12,7 +56,12 @@ final class BridgeServer {
     private var fetchingArtKey: String = ""
     private var trackGeneration = 0
     private let startedAt = Date()
-    private var lastMeta: (title: String, artist: String, album: String, playing: Bool, pos: Double, dur: Double, ts: Double, isAppleMusic: Bool)?
+    private var lastInfo: TrackInfo?
+    private var activeSource: MediaSource?
+    private var lastClientRequest: Date = .distantPast
+    private var lastRefresh: Date = .distantPast
+    private var compiledQueries: [MediaSource: NSAppleScript] = [:]
+
     private let artworkSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -27,144 +76,299 @@ final class BridgeServer {
             self.runHTTPServer(port: 27491)
         }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.refreshNowPlaying()
+            guard let self = self, self.hasRecentClient() else { return }
+            self.refreshNowPlaying()
         }
         refreshNowPlaying()
 
         RunLoop.main.run()
     }
 
-    private func seekTo(seconds: Double) {
-        let target = String(format: "%.2f", max(0, seconds))
-        DispatchQueue.main.async {
-            _ = self.runAS("""
-            if application "Spotify" is running then
-                tell application "Spotify"
-                    if player state is playing or player state is paused then
-                        set player position to \(target)
-                    end if
-                end tell
-            end if
-            if application "Music" is running then
+    private func hasRecentClient() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return Date().timeIntervalSince(lastClientRequest) < Self.idleTimeout
+    }
+
+    /// Records a client request. Returns true when the cached state is stale
+    /// (the bridge was idle) and must be refreshed before answering.
+    private func noteClientRequest() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        lastClientRequest = Date()
+        return Date().timeIntervalSince(lastRefresh) > 1.5
+    }
+
+    // MARK: - Commands
+
+    private func targetSource() -> MediaSource? {
+        lock.lock()
+        let current = activeSource
+        lock.unlock()
+        if let current = current, current.isRunning { return current }
+        if MediaSource.spotify.isRunning { return .spotify }
+        if MediaSource.music.isRunning { return .music }
+        return nil
+    }
+
+    private func commandScript(_ cmd: String, for source: MediaSource) -> String? {
+        let app = source.scriptName
+        let durationExpression = source == .spotify ? "(duration of current track) / 1000" : "duration of current track"
+        let activeGuard = "if player state is playing or player state is paused then"
+
+        switch cmd {
+        case "playpause":
+            return #"tell application "\#(app)" to playpause"#
+        case "next":
+            return #"tell application "\#(app)" to next track"#
+        case "prev":
+            return #"tell application "\#(app)" to previous track"#
+        case "forward":
+            return """
+            tell application "\(app)"
+                \(activeGuard)
+                    set d to \(durationExpression)
+                    set p to (player position) + 10
+                    if p > d - 1 then set p to d - 1
+                    set player position to p
+                end if
+            end tell
+            """
+        case "rewind":
+            return """
+            tell application "\(app)"
+                \(activeGuard)
+                    set p to (player position) - 10
+                    if p < 0 then set p to 0
+                    set player position to p
+                end if
+            end tell
+            """
+        case "volup", "voldown":
+            let delta = cmd == "volup" ? 10 : -10
+            return """
+            tell application "\(app)"
+                set v to (sound volume) + (\(delta))
+                if v > 100 then set v to 100
+                if v < 0 then set v to 0
+                set sound volume to v
+            end tell
+            """
+        case "shuffle":
+            return source == .spotify
+                ? #"tell application "Spotify" to set shuffling to not shuffling"#
+                : #"tell application "Music" to set shuffle enabled to not shuffle enabled"#
+        case "repeat":
+            return source == .spotify
+                ? #"tell application "Spotify" to set repeating to not repeating"#
+                : """
                 tell application "Music"
-                    if player state is playing or player state is paused then
-                        set player position to \(target)
+                    set r to song repeat
+                    if r is off then
+                        set song repeat to all
+                    else if r is all then
+                        set song repeat to one
+                    else
+                        set song repeat to off
                     end if
                 end tell
-            end if
-            """)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                self.refreshNowPlaying()
-            }
+                """
+        default:
+            return nil
         }
     }
 
     private func executeCommand(_ cmd: String) {
         DispatchQueue.main.async {
-            switch cmd {
-            case "playpause":
-                _ = self.runAS("""
-                if application "Spotify" is running then tell application "Spotify" to playpause
-                if application "Music" is running then tell application "Music" to playpause
-                """)
-            case "next":
-                _ = self.runAS("""
-                if application "Spotify" is running then tell application "Spotify" to next track
-                if application "Music" is running then tell application "Music" to next track
-                """)
-            case "prev":
-                _ = self.runAS("""
-                if application "Spotify" is running then tell application "Spotify" to previous track
-                if application "Music" is running then tell application "Music" to previous track
-                """)
-            case "forward":
-                _ = self.runAS("""
-                if application "Spotify" is running then
-                    tell application "Spotify"
-                        if player state is playing or player state is paused then
-                            set d to (duration of current track) / 1000
-                            set p to (player position) + 10
-                            if p > d - 1 then set p to d - 1
-                            set player position to p
-                        end if
-                    end tell
-                end if
-                if application "Music" is running then
-                    tell application "Music"
-                        if player state is playing or player state is paused then
-                            set d to duration of current track
-                            set p to (player position) + 10
-                            if p > d - 1 then set p to d - 1
-                            set player position to p
-                        end if
-                    end tell
-                end if
-                """)
-            case "rewind":
-                _ = self.runAS("""
-                if application "Spotify" is running then
-                    tell application "Spotify"
-                        if player state is playing or player state is paused then
-                            set p to (player position) - 10
-                            if p < 0 then set p to 0
-                            set player position to p
-                        end if
-                    end tell
-                end if
-                if application "Music" is running then
-                    tell application "Music"
-                        if player state is playing or player state is paused then
-                            set p to (player position) - 10
-                            if p < 0 then set p to 0
-                            set player position to p
-                        end if
-                    end tell
-                end if
-                """)
-            default:
-                break
-            }
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                self.refreshNowPlaying()
-            }
+            guard let source = self.targetSource(),
+                  let script = self.commandScript(cmd, for: source) else { return }
+            _ = self.runAS(script)
+            self.scheduleRefresh()
         }
     }
+
+    private func setVolume(_ volume: Int) {
+        let clamped = max(0, min(100, volume))
+        DispatchQueue.main.async {
+            guard let source = self.targetSource() else { return }
+            _ = self.runAS(#"tell application "\#(source.scriptName)" to set sound volume to \#(clamped)"#)
+            self.scheduleRefresh()
+        }
+    }
+
+    private func seekTo(seconds: Double) {
+        let target = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), max(0, seconds))
+        DispatchQueue.main.async {
+            guard let source = self.targetSource() else { return }
+            _ = self.runAS("""
+            tell application "\(source.scriptName)"
+                if player state is playing or player state is paused then
+                    set player position to \(target)
+                end if
+            end tell
+            """)
+            self.scheduleRefresh()
+        }
+    }
+
+    private func scheduleRefresh() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            self.refreshNowPlaying()
+        }
+    }
+
+    // MARK: - Now playing
 
     private func refreshNowPlaying() {
-        if let sp = querySpotify() {
-            let ts = Date().timeIntervalSince1970
-            buildPayload(title: sp.title, artist: sp.artist, album: sp.album, playing: sp.playing, pos: sp.pos, dur: sp.dur, timestamp: ts, artURL: sp.artURL, isAppleMusic: false)
-            return
-        }
-        if let am = queryAppleMusic() {
-            let ts = Date().timeIntervalSince1970
-            buildPayload(title: am.title, artist: am.artist, album: am.album, playing: am.playing, pos: am.pos, dur: am.dur, timestamp: ts, artURL: nil, isAppleMusic: true)
-            return
-        }
+        let spotify = MediaSource.spotify.isRunning ? query(.spotify) : nil
+        let music = MediaSource.music.isRunning ? query(.music) : nil
+
         lock.lock()
-        cachedJSON = #"{"playing":false}"#.data(using: .utf8)!
-        cachedArtwork = Data()
-        cachedArtworkKey = ""
-        lastTrackKey = ""
-        fetchingArtKey = ""
-        trackGeneration += 1
-        lastMeta = nil
+        let previousSource = activeSource
         lock.unlock()
+
+        // Prefer whichever app is actually playing; when both are paused, stick with the
+        // previously active source so controls don't jump between apps.
+        let chosen: TrackInfo?
+        if let spotify = spotify, spotify.playing {
+            chosen = spotify
+        } else if let music = music, music.playing {
+            chosen = music
+        } else if previousSource == .music, let music = music {
+            chosen = music
+        } else {
+            chosen = spotify ?? music
+        }
+
+        lock.lock()
+        lastRefresh = Date()
+        activeSource = chosen?.source
+        lock.unlock()
+
+        guard let info = chosen else {
+            lock.lock()
+            cachedJSON = #"{"playing":false}"#.data(using: .utf8)!
+            cachedArtwork = Data()
+            cachedArtworkKey = ""
+            lastTrackKey = ""
+            fetchingArtKey = ""
+            trackGeneration += 1
+            lastInfo = nil
+            lock.unlock()
+            return
+        }
+        buildPayload(info, timestamp: Date().timeIntervalSince1970)
     }
 
-    private func storeJSON(title: String, artist: String, album: String, playing: Bool, pos: Double, dur: Double, timestamp: Double, key: String, readyKey: String) {
+    private func querySource(_ source: MediaSource) -> String {
+        let sep = "(character id 31)"
+        switch source {
+        case .spotify:
+            return """
+            tell application "Spotify"
+                if player state is playing or player state is paused then
+                    set t to current track
+                    set shuf to false
+                    set rep to false
+                    set vol to -1
+                    try
+                        set shuf to shuffling
+                    end try
+                    try
+                        set rep to repeating
+                    end try
+                    try
+                        set vol to sound volume
+                    end try
+                    return (name of t) & \(sep) & (artist of t) & \(sep) & (album of t) & \(sep) & (player state is playing) & \(sep) & (player position) & \(sep) & ((duration of t) / 1000) & \(sep) & (artwork url of t) & \(sep) & vol & \(sep) & shuf & \(sep) & rep
+                end if
+            end tell
+            return ""
+            """
+        case .music:
+            return """
+            tell application "Music"
+                if player state is playing or player state is paused then
+                    set t to current track
+                    set shuf to false
+                    set rep to "off"
+                    set vol to -1
+                    try
+                        set shuf to shuffle enabled
+                    end try
+                    try
+                        set rep to (song repeat as string)
+                    end try
+                    try
+                        set vol to sound volume
+                    end try
+                    return (name of t) & \(sep) & (artist of t) & \(sep) & (album of t) & \(sep) & (player state is playing) & \(sep) & (player position) & \(sep) & (duration of t) & \(sep) & "" & \(sep) & vol & \(sep) & shuf & \(sep) & rep
+                end if
+            end tell
+            return ""
+            """
+        }
+    }
+
+    private func query(_ source: MediaSource) -> TrackInfo? {
+        let script: NSAppleScript
+        if let compiled = compiledQueries[source] {
+            script = compiled
+        } else {
+            guard let created = NSAppleScript(source: querySource(source)) else { return nil }
+            var compileError: NSDictionary?
+            guard created.compileAndReturnError(&compileError) else { return nil }
+            compiledQueries[source] = created
+            script = created
+        }
+
+        var err: NSDictionary?
+        let result = script.executeAndReturnError(&err)
+        guard err == nil, let out = result.stringValue, !out.isEmpty else { return nil }
+        let p = out.components(separatedBy: Self.fieldSeparator)
+        guard p.count == 10 else { return nil }
+
+        func number(_ value: String) -> Double? {
+            Double(value.replacingOccurrences(of: ",", with: "."))
+        }
+
+        let repeatMode: String
+        if source == .spotify {
+            repeatMode = p[9] == "true" ? "all" : "off"
+        } else {
+            repeatMode = ["off", "one", "all"].contains(p[9]) ? p[9] : "off"
+        }
+
+        return TrackInfo(
+            source: source,
+            title: p[0],
+            artist: p[1],
+            album: p[2],
+            playing: p[3] == "true",
+            position: number(p[4]) ?? 0,
+            duration: number(p[5]) ?? 1,
+            artworkURL: p[6].isEmpty ? nil : p[6],
+            volume: Int(number(p[7]) ?? -1),
+            shuffle: p[8] == "true",
+            repeatMode: repeatMode
+        )
+    }
+
+    private func storeJSON(_ info: TrackInfo, timestamp: Double, key: String, readyKey: String) {
         let dict: [String: Any] = [
-            "playing": playing,
-            "title": title,
-            "artist": artist,
-            "album": album,
-            "position": pos,
-            "duration": max(dur, 1),
+            "playing": info.playing,
+            "title": info.title,
+            "artist": info.artist,
+            "album": info.album,
+            "position": info.position,
+            "duration": max(info.duration, 1),
             "timestamp": timestamp,
             "artKey": key,
             "artReadyKey": readyKey,
-            "source": lastMeta?.isAppleMusic == true ? "Apple Music" : "Spotify"
+            "source": info.source.rawValue,
+            "volume": info.volume,
+            "shuffle": info.shuffle,
+            "repeat": info.repeatMode
         ]
         if let json = try? JSONSerialization.data(withJSONObject: dict) {
             cachedJSON = json
@@ -173,27 +377,14 @@ final class BridgeServer {
 
     private func saveArtworkData(_ data: Data, forKey key: String, generation: Int) {
         lock.lock()
-        guard lastTrackKey == key, trackGeneration == generation else {
-            lock.unlock()
-            return
-        }
+        defer { lock.unlock() }
+        guard lastTrackKey == key, trackGeneration == generation else { return }
         cachedArtwork = data
         cachedArtworkKey = key
         fetchingArtKey = ""
-        if let meta = lastMeta {
-            storeJSON(
-                title: meta.title,
-                artist: meta.artist,
-                album: meta.album,
-                playing: meta.playing,
-                pos: meta.pos,
-                dur: meta.dur,
-                timestamp: Date().timeIntervalSince1970,
-                key: key,
-                readyKey: key
-            )
+        if let info = lastInfo {
+            storeJSON(info, timestamp: Date().timeIntervalSince1970, key: key, readyKey: key)
         }
-        lock.unlock()
     }
 
     private func clearArtworkFetch(for key: String, generation: Int) {
@@ -281,8 +472,7 @@ final class BridgeServer {
                 return
             }
 
-            var artStr = bestMatch.artworkURL
-            artStr = artStr.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+            let artStr = bestMatch.artworkURL.replacingOccurrences(of: "100x100bb", with: "600x600bb")
             guard let imgURL = URL(string: artStr) else {
                 self.clearArtworkFetch(for: key, generation: generation)
                 return
@@ -302,11 +492,11 @@ final class BridgeServer {
         }.resume()
     }
 
-    private func buildPayload(title: String, artist: String, album: String, playing: Bool, pos: Double, dur: Double, timestamp: Double, artURL: String?, isAppleMusic: Bool) {
-        let key = "\(title)||\(artist)||\(album)||\(artURL ?? "")"
+    private func buildPayload(_ info: TrackInfo, timestamp: Double) {
+        let key = "\(info.title)||\(info.artist)||\(info.album)||\(info.artworkURL ?? "")"
         lock.lock()
-        lastMeta = (title, artist, album, playing, pos, dur, timestamp, isAppleMusic)
-        if key != lastTrackKey && !title.isEmpty {
+        lastInfo = info
+        if key != lastTrackKey && !info.title.isEmpty {
             trackGeneration += 1
             lastTrackKey = key
             cachedArtwork = Data()
@@ -315,97 +505,64 @@ final class BridgeServer {
         }
         let generation = trackGeneration
 
-        let needFetch = !title.isEmpty && (cachedArtworkKey != key) && (fetchingArtKey != key)
+        let needFetch = !info.title.isEmpty && (cachedArtworkKey != key) && (fetchingArtKey != key)
         if needFetch {
             fetchingArtKey = key
         }
         let readyKey = (cachedArtworkKey == key && !cachedArtwork.isEmpty) ? key : ""
-        storeJSON(title: title, artist: artist, album: album, playing: playing, pos: pos, dur: dur, timestamp: timestamp, key: key, readyKey: readyKey)
+        storeJSON(info, timestamp: timestamp, key: key, readyKey: readyKey)
         lock.unlock()
 
-        if needFetch {
-            if isAppleMusic {
-                DispatchQueue.main.async {
-                    let artScript = """
-                    tell application "Music"
-                        if (count of artworks of current track) > 0 then
-                            return raw data of artwork 1 of current track
-                        end if
-                    end tell
-                    """
-                    var fetchedData: Data? = nil
-                    if let asObj = NSAppleScript(source: artScript) {
-                        var err: NSDictionary?
-                        let desc = asObj.executeAndReturnError(&err)
-                        if err == nil && !desc.data.isEmpty {
-                            fetchedData = desc.data
-                        }
-                    }
-                    if let d = fetchedData, !d.isEmpty {
-                        if let currentTrack = self.queryAppleMusic(),
-                           currentTrack.title == title,
-                           currentTrack.artist == artist,
-                           currentTrack.album == album {
-                            self.saveArtworkData(d, forKey: key, generation: generation)
-                        } else {
-                            self.clearArtworkFetch(for: key, generation: generation)
-                        }
-                    } else {
-                        self.fetchFallbackArtwork(title: title, artist: artist, album: album, key: key, generation: generation)
+        guard needFetch else { return }
+        let title = info.title, artist = info.artist, album = info.album
+
+        if info.source == .music {
+            DispatchQueue.main.async {
+                let artScript = """
+                tell application "Music"
+                    if (count of artworks of current track) > 0 then
+                        return raw data of artwork 1 of current track
+                    end if
+                end tell
+                """
+                var fetchedData: Data? = nil
+                if let asObj = NSAppleScript(source: artScript) {
+                    var err: NSDictionary?
+                    let desc = asObj.executeAndReturnError(&err)
+                    if err == nil && !desc.data.isEmpty {
+                        fetchedData = desc.data
                     }
                 }
-            } else if let uStr = artURL, !uStr.isEmpty, let u = URL(string: uStr) {
-                var req = URLRequest(url: u)
-                req.cachePolicy = .reloadIgnoringLocalCacheData
-                artworkSession.dataTask(with: req) { [weak self] d, response, _ in
-                    guard let self = self else { return }
-                    if let d = d,
-                       let response = response as? HTTPURLResponse,
-                       (200..<300).contains(response.statusCode),
-                       !d.isEmpty {
+                if let d = fetchedData, !d.isEmpty {
+                    if let currentTrack = self.query(.music),
+                       currentTrack.title == title,
+                       currentTrack.artist == artist,
+                       currentTrack.album == album {
                         self.saveArtworkData(d, forKey: key, generation: generation)
                     } else {
-                        self.fetchFallbackArtwork(title: title, artist: artist, album: album, key: key, generation: generation)
+                        self.clearArtworkFetch(for: key, generation: generation)
                     }
-                }.resume()
-            } else {
-                fetchFallbackArtwork(title: title, artist: artist, album: album, key: key, generation: generation)
+                } else {
+                    self.fetchFallbackArtwork(title: title, artist: artist, album: album, key: key, generation: generation)
+                }
             }
+        } else if let uStr = info.artworkURL, let u = URL(string: uStr) {
+            var req = URLRequest(url: u)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            artworkSession.dataTask(with: req) { [weak self] d, response, _ in
+                guard let self = self else { return }
+                if let d = d,
+                   let response = response as? HTTPURLResponse,
+                   (200..<300).contains(response.statusCode),
+                   !d.isEmpty {
+                    self.saveArtworkData(d, forKey: key, generation: generation)
+                } else {
+                    self.fetchFallbackArtwork(title: title, artist: artist, album: album, key: key, generation: generation)
+                }
+            }.resume()
+        } else {
+            fetchFallbackArtwork(title: title, artist: artist, album: album, key: key, generation: generation)
         }
-    }
-
-    private func querySpotify() -> (title: String, artist: String, album: String, playing: Bool, pos: Double, dur: Double, artURL: String)? {
-        let s = """
-        if application "Spotify" is running then
-            tell application "Spotify"
-                if player state is playing or player state is paused then
-                    return (name of current track) & "|||" & (artist of current track) & "|||" & (album of current track) & "|||" & (player state is playing) & "|||" & (player position) & "|||" & ((duration of current track) / 1000) & "|||" & (artwork url of current track)
-                end if
-            end tell
-        end if
-        return ""
-        """
-        guard let out = runAS(s), !out.isEmpty else { return nil }
-        let p = out.components(separatedBy: "|||")
-        guard p.count == 7 else { return nil }
-        return (p[0], p[1], p[2], p[3] == "true", Double(p[4].replacingOccurrences(of: ",", with: ".")) ?? 0, Double(p[5].replacingOccurrences(of: ",", with: ".")) ?? 1, p[6])
-    }
-
-    private func queryAppleMusic() -> (title: String, artist: String, album: String, playing: Bool, pos: Double, dur: Double)? {
-        let s = """
-        if application "Music" is running then
-            tell application "Music"
-                if player state is playing or player state is paused then
-                    return (name of current track) & "|||" & (artist of current track) & "|||" & (album of current track) & "|||" & (player state is playing) & "|||" & (player position) & "|||" & (duration of current track)
-                end if
-            end tell
-        end if
-        return ""
-        """
-        guard let out = runAS(s), !out.isEmpty else { return nil }
-        let p = out.components(separatedBy: "|||")
-        guard p.count == 6 else { return nil }
-        return (p[0], p[1], p[2], p[3] == "true", Double(p[4].replacingOccurrences(of: ",", with: ".")) ?? 0, Double(p[5].replacingOccurrences(of: ",", with: ".")) ?? 1)
     }
 
     private func runAS(_ src: String) -> String? {
@@ -414,6 +571,8 @@ final class BridgeServer {
         let res = s.executeAndReturnError(&err)
         return err == nil ? res.stringValue : nil
     }
+
+    // MARK: - HTTP
 
     private func readRequest(from client: Int32) -> String? {
         let terminator = Data([13, 10, 13, 10])
@@ -464,11 +623,84 @@ final class BridgeServer {
         _ = writeAll(body, to: socket)
     }
 
+    private func respondOK(_ socket: Int32) {
+        respond(to: socket, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))
+    }
+
+    private func handle(path: String, client: Int32) {
+        if path.hasPrefix("/seek/") {
+            let value = String(path.dropFirst("/seek/".count))
+            if let seconds = Double(value), seconds.isFinite, seconds >= 0 {
+                seekTo(seconds: seconds)
+                respondOK(client)
+            } else {
+                respond(to: client, status: "400 Bad Request", contentType: "application/json", body: Data())
+            }
+        } else if path.hasPrefix("/volume/") {
+            let value = String(path.dropFirst("/volume/".count))
+            if let volume = Int(value), (0...100).contains(volume) {
+                setVolume(volume)
+                respondOK(client)
+            } else {
+                respond(to: client, status: "400 Bad Request", contentType: "application/json", body: Data())
+            }
+        } else if path == "/health" {
+            lock.lock()
+            let hasTrack = lastInfo != nil
+            let source = activeSource?.rawValue ?? ""
+            lock.unlock()
+            let uptime = max(0, Int(Date().timeIntervalSince(startedAt)))
+            let health: [String: Any] = [
+                "ok": true,
+                "trackLoaded": hasTrack,
+                "uptimeSeconds": uptime,
+                "source": source,
+                "version": musicLockVersion
+            ]
+            let body = (try? JSONSerialization.data(withJSONObject: health)) ?? Data(#"{"ok":true}"#.utf8)
+            respond(to: client, status: "200 OK", contentType: "application/json", body: body)
+        } else if path.hasPrefix("/control/") {
+            let command = String(path.dropFirst("/control/".count))
+            let allowedCommands = ["playpause", "next", "prev", "forward", "rewind", "volup", "voldown", "shuffle", "repeat"]
+            if allowedCommands.contains(command) {
+                _ = noteClientRequest()
+                executeCommand(command)
+                respondOK(client)
+            } else {
+                respond(to: client, status: "404 Not Found", contentType: "application/json", body: Data())
+            }
+        } else if path == "/artwork" {
+            lock.lock()
+            let body = cachedArtwork
+            let artId = cachedArtworkKey
+            lock.unlock()
+            let encodedKey = artId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            respond(
+                to: client,
+                status: "200 OK",
+                contentType: "image/jpeg",
+                body: body,
+                additionalHeaders: "X-Art-Key: \(encodedKey)\r\n"
+            )
+        } else if path == "/nowplaying" {
+            if noteClientRequest() {
+                // The bridge was idle; refresh synchronously so the first answer is not stale.
+                DispatchQueue.main.sync { self.refreshNowPlaying() }
+            }
+            lock.lock()
+            let body = cachedJSON
+            lock.unlock()
+            respond(to: client, status: "200 OK", contentType: "application/json", body: body)
+        } else {
+            respond(to: client, status: "404 Not Found", contentType: "application/json", body: Data())
+        }
+    }
+
     private func runHTTPServer(port: UInt16) {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             NSLog("MusicLock bridge could not create socket: %@", String(cString: strerror(errno)))
-            return
+            exit(1)
         }
         defer { close(fd) }
 
@@ -486,12 +718,16 @@ final class BridgeServer {
             }
         }
         guard bindRes == 0 else {
+            // Exit so launchd (KeepAlive) restarts us and retries the bind instead of
+            // leaving a running agent that never serves requests.
             NSLog("MusicLock bridge could not bind port %d: %@", Int(port), String(cString: strerror(errno)))
-            return
+            sleep(2)
+            exit(1)
         }
         guard listen(fd, 16) == 0 else {
             NSLog("MusicLock bridge could not listen on port %d: %@", Int(port), String(cString: strerror(errno)))
-            return
+            sleep(2)
+            exit(1)
         }
 
         while true {
@@ -505,6 +741,8 @@ final class BridgeServer {
 
             var noSignal: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
             guard let request = readRequest(from: client) else {
                 close(client)
@@ -512,81 +750,14 @@ final class BridgeServer {
             }
             let requestLine = request.components(separatedBy: "\r\n").first ?? ""
             let parts = requestLine.split(whereSeparator: \.isWhitespace)
-            guard parts.count == 3 else {
+            if parts.count != 3 {
                 respond(to: client, status: "400 Bad Request", contentType: "application/json", body: Data())
-                close(client)
-                continue
-            }
-            guard parts[0] == "GET" else {
+            } else if parts[0] != "GET" {
                 respond(to: client, status: "405 Method Not Allowed", contentType: "application/json", body: Data())
-                close(client)
-                continue
-            }
-
-            let target = String(parts[1])
-            let path = String(target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
-            if path.hasPrefix("/seek/") {
-                let value = String(path.dropFirst("/seek/".count))
-                if let seconds = Double(value), seconds.isFinite, seconds >= 0 {
-                    seekTo(seconds: seconds)
-                    respond(
-                        to: client,
-                        status: "200 OK",
-                        contentType: "application/json",
-                        body: Data(#"{"ok":true}"#.utf8)
-                    )
-                } else {
-                    respond(to: client, status: "400 Bad Request", contentType: "application/json", body: Data())
-                }
-            } else if path == "/health" {
-                lock.lock()
-                let hasTrack = lastMeta != nil
-                let source = lastMeta?.isAppleMusic == true ? "Apple Music" : "Spotify"
-                lock.unlock()
-                let uptime = max(0, Int(Date().timeIntervalSince(self.startedAt)))
-                let health: [String: Any] = [
-                    "ok": true,
-                    "trackLoaded": hasTrack,
-                    "uptimeSeconds": uptime,
-                    "source": source,
-                    "version": "1.3.1"
-                ]
-                let body = (try? JSONSerialization.data(withJSONObject: health)) ?? Data(#"{"ok":true}"#.utf8)
-                respond(to: client, status: "200 OK", contentType: "application/json", body: body)
-            } else if path.hasPrefix("/control/") {
-                let command = String(path.dropFirst("/control/".count))
-                let allowedCommands = ["playpause", "next", "prev", "forward", "rewind"]
-                if allowedCommands.contains(command) {
-                    executeCommand(command)
-                    respond(
-                        to: client,
-                        status: "200 OK",
-                        contentType: "application/json",
-                        body: Data(#"{"ok":true}"#.utf8)
-                    )
-                } else {
-                    respond(to: client, status: "404 Not Found", contentType: "application/json", body: Data())
-                }
-            } else if path == "/artwork" {
-                lock.lock()
-                let body = cachedArtwork
-                let artId = cachedArtworkKey
-                lock.unlock()
-                let encodedKey = artId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-                respond(
-                    to: client,
-                    status: "200 OK",
-                    contentType: "image/jpeg",
-                    body: body,
-                    additionalHeaders: "X-Art-Key: \(encodedKey)\r\n"
-                )
-            } else if path == "/nowplaying" {
-                lock.lock()
-                let body = cachedJSON
-                lock.unlock()
-                respond(to: client, status: "200 OK", contentType: "application/json", body: body)
             } else {
-                respond(to: client, status: "404 Not Found", contentType: "application/json", body: Data())
+                let target = String(parts[1])
+                let path = String(target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+                handle(path: path, client: client)
             }
             close(client)
         }

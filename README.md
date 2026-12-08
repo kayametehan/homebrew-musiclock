@@ -5,12 +5,20 @@ MusicLock is a macOS screen saver that displays the current Apple Music or Spoti
 ## Features
 
 - Now playing from Spotify or Apple Music (the app that is actually playing wins when both are open)
-- Synchronized lyrics from LRCLIB with a fuzzy-search fallback, instrumental detection and a lyrics timing offset
+- Synchronized lyrics from LRCLIB in a smoothly scrolling list, with a fuzzy-search fallback, instrumental detection and a lyrics timing offset
 - Playback controls: play/pause, previous/next, ±10 s, seek on the progress bar or by clicking a lyric line
-- Volume, shuffle and repeat controls
-- Five layouts (Classic, Vinyl, Poster, Aurora, Minimal) with an accent color taken from the artwork
+- Volume, shuffle and repeat controls, plus a favorite (heart) button for Apple Music (Spotify offers no scripting API for liking tracks)
+- Nine layouts with an accent color taken from the artwork: Classic, Vinyl, Poster, Aurora, Minimal, Cover (full-screen artwork), Cassette (spinning tape reels), Ring (circular visualizer) and Magazine (editorial typography with the current lyric as a pull quote)
 - Auto-hiding controls and slow content drift against burn-in
 - Settings via **System Settings → Screen Saver → MusicLock → Options…**
+- Menu bar icon: now playing, playback and favorite controls, start the screen saver, clear the lyrics/artwork cache, restart the bridge
+
+To hide the menu bar icon use its **Hide Menu Bar Icon** item. To show it again:
+
+```sh
+defaults write com.mete.musiclockagent ShowMenuBarIcon -bool true
+launchctl kickstart -k gui/$(id -u)/com.mete.musiclockagent
+```
 
 ### Keyboard shortcuts
 
@@ -21,6 +29,7 @@ MusicLock is a macOS screen saver that displays the current Apple Music or Spoti
 | N / P | Next / previous track |
 | ↑ / ↓ | Volume |
 | S / R | Shuffle / repeat |
+| L | Favorite (Apple Music) |
 | [ / ] (or , / .) | Shift lyrics timing by 0.25 s, 0 resets |
 | T | Next layout |
 

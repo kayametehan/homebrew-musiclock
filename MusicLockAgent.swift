@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-let musicLockVersion = "1.4.1"
+let musicLockVersion = "1.5.0"
 
 enum MediaSource: String {
     case spotify = "Spotify"
@@ -38,6 +38,8 @@ struct TrackInfo {
     let volume: Int
     let shuffle: Bool
     let repeatMode: String
+    /// nil when the source cannot mark favorites (Spotify has no scripting support for it).
+    let favorite: Bool?
 }
 
 final class BridgeServer {
@@ -75,13 +77,23 @@ final class BridgeServer {
         DispatchQueue.global(qos: .userInitiated).async {
             self.runHTTPServer(port: 27491)
         }
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        let poll = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self = self, self.hasRecentClient() else { return }
             self.refreshNowPlaying()
         }
+        RunLoop.main.add(poll, forMode: .common)
         refreshNowPlaying()
 
-        RunLoop.main.run()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        MenuBarController.shared.install()
+        app.run()
+    }
+
+    func currentInfo() -> TrackInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastInfo
     }
 
     private func hasRecentClient() -> Bool {
@@ -173,12 +185,21 @@ final class BridgeServer {
                     end if
                 end tell
                 """
+        case "favorite":
+            guard source == .music else { return nil }
+            return """
+            tell application "Music"
+                if player state is playing or player state is paused then
+                    set favorited of current track to not (favorited of current track)
+                end if
+            end tell
+            """
         default:
             return nil
         }
     }
 
-    private func executeCommand(_ cmd: String) {
+    func executeCommand(_ cmd: String) {
         DispatchQueue.main.async {
             guard let source = self.targetSource(),
                   let script = self.commandScript(cmd, for: source) else { return }
@@ -219,7 +240,7 @@ final class BridgeServer {
 
     // MARK: - Now playing
 
-    private func refreshNowPlaying() {
+    func refreshNowPlaying() {
         let spotify = MediaSource.spotify.isRunning ? query(.spotify) : nil
         let music = MediaSource.music.isRunning ? query(.music) : nil
 
@@ -271,6 +292,7 @@ final class BridgeServer {
                     set shuf to false
                     set rep to false
                     set vol to -1
+                    set fav to "na"
                     try
                         set shuf to shuffling
                     end try
@@ -280,7 +302,7 @@ final class BridgeServer {
                     try
                         set vol to sound volume
                     end try
-                    return (name of t) & \(sep) & (artist of t) & \(sep) & (album of t) & \(sep) & (player state is playing) & \(sep) & (player position) & \(sep) & ((duration of t) / 1000) & \(sep) & (artwork url of t) & \(sep) & vol & \(sep) & shuf & \(sep) & rep
+                    return (name of t) & \(sep) & (artist of t) & \(sep) & (album of t) & \(sep) & (player state is playing) & \(sep) & (player position) & \(sep) & ((duration of t) / 1000) & \(sep) & (artwork url of t) & \(sep) & vol & \(sep) & shuf & \(sep) & rep & \(sep) & fav
                 end if
             end tell
             return ""
@@ -293,8 +315,12 @@ final class BridgeServer {
                     set shuf to false
                     set rep to "off"
                     set vol to -1
+                    set fav to "na"
                     try
                         set shuf to shuffle enabled
+                    end try
+                    try
+                        set fav to (favorited of t) as string
                     end try
                     try
                         set rep to (song repeat as string)
@@ -302,7 +328,7 @@ final class BridgeServer {
                     try
                         set vol to sound volume
                     end try
-                    return (name of t) & \(sep) & (artist of t) & \(sep) & (album of t) & \(sep) & (player state is playing) & \(sep) & (player position) & \(sep) & (duration of t) & \(sep) & "" & \(sep) & vol & \(sep) & shuf & \(sep) & rep
+                    return (name of t) & \(sep) & (artist of t) & \(sep) & (album of t) & \(sep) & (player state is playing) & \(sep) & (player position) & \(sep) & (duration of t) & \(sep) & "" & \(sep) & vol & \(sep) & shuf & \(sep) & rep & \(sep) & fav
                 end if
             end tell
             return ""
@@ -326,7 +352,7 @@ final class BridgeServer {
         let result = script.executeAndReturnError(&err)
         guard err == nil, let out = result.stringValue, !out.isEmpty else { return nil }
         let p = out.components(separatedBy: Self.fieldSeparator)
-        guard p.count == 10 else { return nil }
+        guard p.count == 11 else { return nil }
 
         func number(_ value: String) -> Double? {
             Double(value.replacingOccurrences(of: ",", with: "."))
@@ -350,7 +376,8 @@ final class BridgeServer {
             artworkURL: p[6].isEmpty ? nil : p[6],
             volume: Int(number(p[7]) ?? -1),
             shuffle: p[8] == "true",
-            repeatMode: repeatMode
+            repeatMode: repeatMode,
+            favorite: p[10] == "na" ? nil : (p[10] == "true")
         )
     }
 
@@ -368,7 +395,9 @@ final class BridgeServer {
             "source": info.source.rawValue,
             "volume": info.volume,
             "shuffle": info.shuffle,
-            "repeat": info.repeatMode
+            "repeat": info.repeatMode,
+            "canFavorite": info.favorite != nil,
+            "favorite": info.favorite ?? false
         ]
         if let json = try? JSONSerialization.data(withJSONObject: dict) {
             cachedJSON = json
@@ -661,7 +690,7 @@ final class BridgeServer {
             respond(to: client, status: "200 OK", contentType: "application/json", body: body)
         } else if path.hasPrefix("/control/") {
             let command = String(path.dropFirst("/control/".count))
-            let allowedCommands = ["playpause", "next", "prev", "forward", "rewind", "volup", "voldown", "shuffle", "repeat"]
+            let allowedCommands = ["playpause", "next", "prev", "forward", "rewind", "volup", "voldown", "shuffle", "repeat", "favorite"]
             if allowedCommands.contains(command) {
                 _ = noteClientRequest()
                 executeCommand(command)
@@ -761,6 +790,153 @@ final class BridgeServer {
             }
             close(client)
         }
+    }
+}
+
+// MARK: - Menu bar
+
+final class MenuBarController: NSObject, NSMenuDelegate {
+    static let shared = MenuBarController()
+
+    private static let showIconKey = "ShowMenuBarIcon"
+    private let defaults = UserDefaults(suiteName: "com.mete.musiclockagent") ?? .standard
+    private var statusItem: NSStatusItem?
+
+    func install() {
+        guard statusItem == nil,
+              (defaults.object(forKey: Self.showIconKey) as? Bool) ?? true else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "MusicLock")
+        image?.isTemplate = true
+        item.button?.image = image
+        item.button?.toolTip = "MusicLock"
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        item.menu = menu
+        statusItem = item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        BridgeServer.shared.refreshNowPlaying()
+        let info = BridgeServer.shared.currentInfo()
+        menu.removeAllItems()
+
+        if let info = info {
+            let titleItem = NSMenuItem(title: info.title, action: nil, keyEquivalent: "")
+            titleItem.attributedTitle = NSAttributedString(
+                string: info.title,
+                attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]
+            )
+            titleItem.isEnabled = false
+            menu.addItem(titleItem)
+            let detail = info.album.isEmpty ? info.artist : "\(info.artist) — \(info.album)"
+            menu.addItem(disabled(detail))
+            menu.addItem(disabled("\(info.source.rawValue) · \(info.playing ? "Çalıyor" : "Duraklatıldı")"))
+            menu.addItem(.separator())
+            menu.addItem(action(info.playing ? "Duraklat" : "Oynat", #selector(playPause)))
+            menu.addItem(action("Sonraki Parça", #selector(nextTrack)))
+            menu.addItem(action("Önceki Parça", #selector(previousTrack)))
+            if let favorite = info.favorite {
+                menu.addItem(action(favorite ? "Favorilerden Çıkar" : "Favorilere Ekle", #selector(toggleFavorite)))
+            }
+        } else {
+            menu.addItem(disabled("Çalan parça yok"))
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(action("Ekran Koruyucuyu Başlat", #selector(startScreenSaver)))
+        menu.addItem(action("Ekran Koruyucu Ayarları…", #selector(openScreenSaverSettings)))
+        menu.addItem(.separator())
+        menu.addItem(action("Söz ve Kapak Önbelleğini Temizle", #selector(clearCaches)))
+        menu.addItem(action("Köprüyü Yeniden Başlat", #selector(restartBridge)))
+        menu.addItem(action("Menü Çubuğu Simgesini Gizle", #selector(hideIcon)))
+        menu.addItem(.separator())
+        menu.addItem(disabled("MusicLock \(musicLockVersion)"))
+    }
+
+    private func disabled(_ title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
+    private func action(_ title: String, _ selector: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    @objc private func playPause() { BridgeServer.shared.executeCommand("playpause") }
+    @objc private func nextTrack() { BridgeServer.shared.executeCommand("next") }
+    @objc private func previousTrack() { BridgeServer.shared.executeCommand("prev") }
+    @objc private func toggleFavorite() { BridgeServer.shared.executeCommand("favorite") }
+
+    @objc private func startScreenSaver() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/CoreServices/ScreenSaverEngine.app"))
+    }
+
+    @objc private func openScreenSaverSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.ScreenSaver-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func clearCaches() {
+        let fileManager = FileManager.default
+        let library = fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
+        let container = library.appendingPathComponent(
+            "Containers/com.apple.ScreenSaver.Engine.legacyScreenSaver/Data/Library",
+            isDirectory: true
+        )
+        // Only the cache folders: ~/Library/Application Support/MusicLock also holds this agent.
+        let targets = [
+            container.appendingPathComponent("Application Support/MusicLock/Lyrics"),
+            container.appendingPathComponent("Caches/MusicLock/Artwork"),
+            library.appendingPathComponent("Application Support/MusicLock/Lyrics"),
+            library.appendingPathComponent("Caches/MusicLock/Artwork")
+        ]
+        var removed = 0
+        var failed: [String] = []
+        for target in targets where fileManager.fileExists(atPath: target.path) {
+            do {
+                try fileManager.removeItem(at: target)
+                removed += 1
+            } catch {
+                failed.append(target.path)
+            }
+        }
+        showAlert(
+            title: failed.isEmpty ? "Önbellek temizlendi" : "Önbelleğin bir kısmı silinemedi",
+            message: failed.isEmpty
+                ? (removed == 0 ? "Silinecek önbellek yoktu." : "Sözler ve kapaklar bir sonraki çalışta yeniden indirilecek.")
+                : "macOS diğer uygulama verilerine erişime izin vermedi:\n" + failed.joined(separator: "\n")
+        )
+    }
+
+    @objc private func restartBridge() {
+        // launchd (KeepAlive) starts the agent again right away.
+        exit(0)
+    }
+
+    @objc private func hideIcon() {
+        defaults.set(false, forKey: Self.showIconKey)
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+        showAlert(
+            title: "Menü çubuğu simgesi gizlendi",
+            message: "Geri getirmek için Terminal'de çalıştırın:\n\ndefaults write com.mete.musiclockagent ShowMenuBarIcon -bool true && launchctl kickstart -k gui/$(id -u)/com.mete.musiclockagent"
+        )
+    }
+
+    private func showAlert(title: String, message: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.runModal()
     }
 }
 

@@ -28,9 +28,13 @@ struct ControlFramePreferenceKey: PreferenceKey {
 }
 
 enum SaverTheme {
-    static let count = 5
-    static let names = ["Klasik", "Plak", "Poster", "Aurora", "Minimal"]
-    static let icons = ["square.split.2x1", "opticaldisc", "rectangle.portrait", "sparkles", "text.alignleft"]
+    static let count = 9
+    static let names = ["Klasik", "Plak", "Poster", "Aurora", "Minimal", "Kapak", "Kaset", "Halka", "Dergi"]
+    static let icons = ["square.split.2x1", "opticaldisc", "rectangle.portrait", "sparkles", "text.alignleft", "photo", "recordingtape", "circle.dashed", "newspaper"]
+    static let cover = 5
+    static let cassette = 6
+    static let ring = 7
+    static let magazine = 8
 
     static func normalized(_ index: Int) -> Int {
         (index % count + count) % count
@@ -114,9 +118,10 @@ final class SaverMusicManager: ObservableObject {
     @Published var volume: Int = -1
     @Published var shuffle: Bool = false
     @Published var repeatMode: String = "off"
+    @Published var canFavorite: Bool = false
+    @Published var isFavorite: Bool = false
     @Published var controlsVisible: Bool = true
     @Published var driftOffset: CGSize = .zero
-    @Published var toastText: String? = nil
 
     var themeIndex: Int { prefs.themeIndex }
     var controlFrames: [String: CGRect] = [:]
@@ -140,7 +145,6 @@ final class SaverMusicManager: ObservableObject {
     private var lastMouseLocation: NSPoint = NSEvent.mouseLocation
     private var lastMouseMoveDate: Date = Date()
     private var lastDriftDate: Date = Date()
-    private var toastToken: Int = 0
 
     private lazy var noCacheSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -267,7 +271,13 @@ final class SaverMusicManager: ObservableObject {
         }
 
         let pt = CGPoint(x: loc.x - mouseScreen.frame.minX, y: mouseScreen.frame.maxY - loc.y)
-        let hitEntry = controlFrames.first(where: { $0.value.insetBy(dx: -4, dy: -4).contains(pt) })
+        let lyricsViewport = controlFrames["lyricsViewport"]
+        let hitEntry = controlFrames.first(where: { key, rect in
+            if key == "lyricsViewport" { return false }
+            // Lines scrolled out of the lyrics list are still laid out; ignore them.
+            if key.hasPrefix("lyric_"), let viewport = lyricsViewport, !viewport.contains(pt) { return false }
+            return rect.insetBy(dx: -4, dy: -4).contains(pt)
+        })
         let hitID = hitEntry?.key
 
         if hoveredControl != hitID {
@@ -328,7 +338,6 @@ final class SaverMusicManager: ObservableObject {
         lastActionDate = now
         lastSettingsChangeDate = now
         volume = clamped
-        showToast("Ses %\(clamped)")
         sendToBridge("/volume/\(clamped)")
     }
 
@@ -339,11 +348,6 @@ final class SaverMusicManager: ObservableObject {
         updated.save()
         prefs = updated
         updateActiveLine(for: position)
-        showToast(
-            updated.lyricsOffset == 0
-                ? "Söz zamanlaması sıfırlandı"
-                : String(format: "Söz zamanlaması %+.2f sn", updated.lyricsOffset)
-        )
     }
 
     func triggerControl(_ cmd: String) {
@@ -368,7 +372,6 @@ final class SaverMusicManager: ObservableObject {
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                 prefs = updated
             }
-            showToast("Tema: \(SaverTheme.names[updated.themeIndex])")
             return
         }
 
@@ -396,11 +399,13 @@ final class SaverMusicManager: ObservableObject {
             guard volume >= 0 else { return }
             lastSettingsChangeDate = now
             volume = max(0, min(100, volume + (cmd == "volup" ? 10 : -10)))
-            showToast("Ses %\(volume)")
         case "shuffle":
             lastSettingsChangeDate = now
             shuffle.toggle()
-            showToast(shuffle ? "Karıştır açık" : "Karıştır kapalı")
+        case "favorite":
+            guard canFavorite else { return }
+            lastSettingsChangeDate = now
+            isFavorite.toggle()
         case "repeat":
             lastSettingsChangeDate = now
             if mediaSource == "Spotify" {
@@ -408,26 +413,11 @@ final class SaverMusicManager: ObservableObject {
             } else {
                 repeatMode = repeatMode == "off" ? "all" : (repeatMode == "all" ? "one" : "off")
             }
-            showToast(repeatMode == "off" ? "Tekrar kapalı" : (repeatMode == "one" ? "Parçayı tekrarla" : "Tümünü tekrarla"))
         default:
             break
         }
 
         sendToBridge("/control/\(cmd)")
-    }
-
-    func showToast(_ text: String) {
-        toastToken += 1
-        let token = toastToken
-        withAnimation(.easeOut(duration: 0.18)) {
-            toastText = text
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-            guard let self = self, self.toastToken == token else { return }
-            withAnimation(.easeIn(duration: 0.3)) {
-                self.toastText = nil
-            }
-        }
     }
 
     private func sendToBridge(_ path: String) {
@@ -495,6 +485,10 @@ final class SaverMusicManager: ObservableObject {
             if shuffle != reportedShuffle { shuffle = reportedShuffle }
             let reportedRepeat = (json["repeat"] as? String) ?? "off"
             if repeatMode != reportedRepeat { repeatMode = reportedRepeat }
+            let reportedCanFavorite = (json["canFavorite"] as? Bool) ?? false
+            if canFavorite != reportedCanFavorite { canFavorite = reportedCanFavorite }
+            let reportedFavorite = (json["favorite"] as? Bool) ?? false
+            if isFavorite != reportedFavorite { isFavorite = reportedFavorite }
         }
 
         let transitDelay = ts > 0 ? max(0, min(0.25, Date().timeIntervalSince1970 - ts)) : 0.0
@@ -594,6 +588,8 @@ final class SaverMusicManager: ObservableObject {
         lastSyncDate = Date()
         mediaSource = ""
         volume = -1
+        canFavorite = false
+        isFavorite = false
     }
 
     // MARK: Artwork
@@ -800,7 +796,7 @@ final class SaverMusicManager: ObservableObject {
     private func lyricsRequest(_ url: URL, trackKey: String, completion: @escaping (LyricsLookup) -> Void) {
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
-        req.setValue("MusicLockSaver/1.4.1 (https://github.com/kayametehan/homebrew-musiclock)", forHTTPHeaderField: "User-Agent")
+        req.setValue("MusicLockSaver/1.5.0 (https://github.com/kayametehan/homebrew-musiclock)", forHTTPHeaderField: "User-Agent")
 
         let task = URLSession.shared.dataTask(with: req) { data, response, error in
             let statusCode = (response as? HTTPURLResponse)?.statusCode
@@ -1136,6 +1132,9 @@ struct SecondaryControlsView: View {
     var body: some View {
         HStack(spacing: 8) {
             toggleButton(id: "shuffle", systemName: "shuffle", isOn: player.shuffle)
+            if player.canFavorite {
+                toggleButton(id: "favorite", systemName: player.isFavorite ? "heart.fill" : "heart", isOn: player.isFavorite)
+            }
             Spacer(minLength: 4)
             if player.volume >= 0 {
                 toggleButton(id: "voldown", systemName: "speaker.fill", isOn: false)
@@ -1213,6 +1212,235 @@ struct ThemePillButton: View {
     }
 }
 
+// MARK: - Theme artwork
+
+struct CassetteView: View {
+    let artwork: NSImage?
+    let title: String
+    let artist: String
+    let isPlaying: Bool
+    let progress: Double
+    let accent: Color
+    let width: CGFloat
+
+    var body: some View {
+        let height = width * 0.64
+        let paper = Color(red: 0.95, green: 0.92, blue: 0.85)
+
+        ZStack(alignment: .top) {
+            RoundedRectangle(cornerRadius: width * 0.045, style: .continuous)
+                .fill(LinearGradient(colors: [Color(white: 0.2), Color(white: 0.09)], startPoint: .top, endPoint: .bottom))
+                .overlay(
+                    RoundedRectangle(cornerRadius: width * 0.045, style: .continuous)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.5), radius: 24, y: 14)
+
+            VStack(spacing: height * 0.05) {
+                // Paper label with the artwork and a handwritten title.
+                VStack(spacing: 0) {
+                    accent.frame(height: height * 0.045)
+                    HStack(spacing: 12) {
+                        Group {
+                            if let artwork = artwork {
+                                Image(nsImage: artwork).resizable().aspectRatio(1, contentMode: .fill)
+                            } else {
+                                Color.black.opacity(0.15)
+                            }
+                        }
+                        .frame(width: height * 0.17, height: height * 0.17)
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(title)
+                                .font(.custom("Marker Felt", size: height * 0.085))
+                                .foregroundStyle(Color(red: 0.1, green: 0.12, blue: 0.3))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.5)
+                            Text(artist)
+                                .font(.custom("Noteworthy", size: height * 0.06))
+                                .foregroundStyle(Color(red: 0.2, green: 0.2, blue: 0.35).opacity(0.85))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Text("A")
+                            .font(.custom("Marker Felt", size: height * 0.12))
+                            .foregroundStyle(accent.opacity(0.9))
+                    }
+                    .padding(.horizontal, width * 0.04)
+                    .padding(.vertical, height * 0.03)
+
+                    reelWindow(width: width * 0.62, height: height * 0.22)
+                        .padding(.bottom, height * 0.05)
+                }
+                .frame(width: width * 0.88)
+                .background(RoundedRectangle(cornerRadius: 6).fill(paper))
+
+                CassetteBottomShape()
+                    .fill(Color(white: 0.13))
+                    .overlay(
+                        HStack(spacing: width * 0.24) {
+                            Circle().fill(Color.black.opacity(0.7)).frame(width: height * 0.05)
+                            Circle().fill(Color.black.opacity(0.7)).frame(width: height * 0.05)
+                        }
+                    )
+                    .overlay(CassetteBottomShape().stroke(Color.white.opacity(0.1), lineWidth: 1))
+                    .frame(width: width * 0.62, height: height * 0.17)
+            }
+            .padding(.top, height * 0.06)
+
+            // Corner screws
+            VStack {
+                HStack { screw; Spacer(); screw }
+                Spacer()
+                HStack { screw; Spacer(); screw }
+            }
+            .padding(width * 0.022)
+        }
+        .frame(width: width, height: height)
+    }
+
+    private var screw: some View {
+        Circle()
+            .fill(Color(white: 0.35))
+            .overlay(Rectangle().fill(Color.black.opacity(0.5)).frame(height: 1).rotationEffect(.degrees(35)))
+            .frame(width: width * 0.025, height: width * 0.025)
+    }
+
+    private func reelWindow(width: CGFloat, height: CGFloat) -> some View {
+        let clamped = max(0, min(1, progress))
+        let reelSize = height * 0.62
+        let maxTape = height * 1.5
+        return TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { context in
+            let angle = isPlaying ? (context.date.timeIntervalSinceReferenceDate * 140).truncatingRemainder(dividingBy: 360) : 0
+            ZStack {
+                RoundedRectangle(cornerRadius: height * 0.5, style: .continuous)
+                    .fill(Color(white: 0.06))
+                // Tape running between the reels
+                Rectangle()
+                    .fill(Color(red: 0.24, green: 0.15, blue: 0.1))
+                    .frame(width: width * 0.5, height: 2)
+                    .offset(y: height * 0.3)
+                HStack {
+                    reel(angle: angle, tape: reelSize + (maxTape - reelSize) * CGFloat(1 - clamped), hub: reelSize)
+                    Spacer()
+                    reel(angle: angle, tape: reelSize + (maxTape - reelSize) * CGFloat(clamped), hub: reelSize)
+                }
+                .padding(.horizontal, width * 0.1)
+            }
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: height * 0.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: height * 0.5, style: .continuous)
+                    .stroke(Color.black.opacity(0.6), lineWidth: 2)
+            )
+        }
+    }
+
+    private func reel(angle: Double, tape: CGFloat, hub: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .fill(Color(red: 0.22, green: 0.14, blue: 0.09))
+                .frame(width: tape, height: tape)
+            Circle()
+                .fill(Color(white: 0.92))
+                .frame(width: hub, height: hub)
+            ForEach(0..<6, id: \.self) { index in
+                Capsule()
+                    .fill(Color(white: 0.55))
+                    .frame(width: hub * 0.12, height: hub * 0.32)
+                    .offset(y: -hub * 0.22)
+                    .rotationEffect(.degrees(Double(index) * 60))
+            }
+            Circle()
+                .fill(Color(white: 0.25))
+                .frame(width: hub * 0.22, height: hub * 0.22)
+        }
+        .rotationEffect(.degrees(angle))
+        .frame(width: hub, height: hub)
+        .animation(.easeInOut(duration: 0.6), value: tape)
+    }
+}
+
+struct CassetteBottomShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let inset = rect.width * 0.08
+        path.move(to: CGPoint(x: rect.minX + inset, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - inset, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct RingVisualizerView: View {
+    let artwork: NSImage?
+    let size: CGFloat
+    let isPlaying: Bool
+    let accent: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            ZStack {
+                Circle()
+                    .fill(accent.opacity(isPlaying ? 0.28 : 0.12))
+                    .frame(width: size * 0.78, height: size * 0.78)
+                    .blur(radius: size * 0.12)
+
+                Canvas { context, canvasSize in
+                    let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
+                    let inner = size * 0.385
+                    let bars = 96
+                    for index in 0..<bars {
+                        let fraction = Double(index) / Double(bars)
+                        let angle = fraction * 2 * .pi - .pi / 2
+                        let i = Double(index)
+                        let energy: Double
+                        if isPlaying {
+                            let a = sin(t * 2.3 + i * 0.31)
+                            let b = sin(t * 1.4 - i * 0.17 + 1.3)
+                            let c = sin(t * 3.7 + i * 0.07)
+                            energy = max(0.06, min(1, 0.45 + 0.3 * a * b + 0.25 * c))
+                        } else {
+                            energy = 0.08
+                        }
+                        let length = size * (0.025 + 0.085 * energy)
+                        let start = CGPoint(x: center.x + cos(angle) * inner, y: center.y + sin(angle) * inner)
+                        let end = CGPoint(x: center.x + cos(angle) * (inner + length), y: center.y + sin(angle) * (inner + length))
+                        var path = Path()
+                        path.move(to: start)
+                        path.addLine(to: end)
+                        context.stroke(
+                            path,
+                            with: .color(accent.opacity(0.35 + 0.6 * energy)),
+                            style: StrokeStyle(lineWidth: size * 0.011, lineCap: .round)
+                        )
+                    }
+                }
+                .frame(width: size, height: size)
+
+                Group {
+                    if let artwork = artwork {
+                        Image(nsImage: artwork).resizable().aspectRatio(1, contentMode: .fill)
+                    } else {
+                        Circle().fill(Color.white.opacity(0.06))
+                            .overlay(Image(systemName: "music.note").font(.system(size: size * 0.1)).foregroundStyle(.white.opacity(0.3)))
+                    }
+                }
+                .frame(width: size * 0.68, height: size * 0.68)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1.5))
+                .rotationEffect(.degrees(isPlaying ? (t * 6).truncatingRemainder(dividingBy: 360) : 0))
+                .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
+            }
+            .frame(width: size, height: size)
+        }
+    }
+}
+
 // MARK: - Main view
 
 struct SaverMusicView: View {
@@ -1227,7 +1455,27 @@ struct SaverMusicView: View {
             ZStack {
                 Color.black
 
-                if let artwork = player.artwork {
+                if let artwork = player.artwork, mode == SaverTheme.cover, !isPreview, !isCompact {
+                    Image(nsImage: artwork)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .scaleEffect(player.ambientBreath ? 1.04 : 1.0)
+                        .brightness(-0.06)
+                        .clipped()
+                        .overlay(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.35),
+                                    .init(color: .black.opacity(0.55), location: 0.7),
+                                    .init(color: .black.opacity(0.9), location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .transition(.opacity)
+                } else if let artwork = player.artwork {
                     Image(nsImage: artwork)
                         .resizable()
                         .scaledToFill()
@@ -1275,6 +1523,14 @@ struct SaverMusicView: View {
                         Group {
                             if mode == 2 || isCompact {
                                 posterModeView(geo: geo)
+                            } else if mode == SaverTheme.cover {
+                                coverModeView(geo: geo)
+                            } else if mode == SaverTheme.cassette {
+                                cassetteModeView(geo: geo)
+                            } else if mode == SaverTheme.ring {
+                                ringModeView(geo: geo)
+                            } else if mode == SaverTheme.magazine {
+                                magazineModeView(geo: geo)
                             } else if mode == 1 {
                                 vinylModeView(geo: geo)
                             } else if mode == 3 {
@@ -1294,18 +1550,6 @@ struct SaverMusicView: View {
                             .padding(.horizontal, 44)
                             .frame(maxHeight: .infinity, alignment: .top)
 
-                        if let toast = player.toastText {
-                            Text(toast)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 10)
-                                .background(Capsule().fill(Color.black.opacity(0.45)))
-                                .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
-                                .padding(.bottom, geo.size.height * 0.07)
-                                .frame(maxHeight: .infinity, alignment: .bottom)
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                        }
                     }
                     .offset(player.driftOffset)
                 }
@@ -1631,47 +1875,302 @@ struct SaverMusicView: View {
         .frame(width: width)
     }
 
+    /// Line the lyrics list should keep centered: the active line for synced lyrics, an
+    /// estimate from the playback progress for plain lyrics.
+    private var lyricsScrollTarget: Int {
+        guard !player.lyrics.isEmpty else { return 0 }
+        if player.lyrics.first?.isSynchronized == true {
+            return min(max(player.activeLineIndex, 0), player.lyrics.count - 1)
+        }
+        let progress = max(0, min(1, player.position / max(player.duration, 1)))
+        return min(player.lyrics.count - 1, Int(progress * Double(player.lyrics.count)))
+    }
+
     @ViewBuilder
     private func lyricsColumn(geo: GeometryProxy) -> some View {
         let colWidth = min(560, geo.size.width * 0.45)
-        let colHeight = min(430, geo.size.height * 0.47)
-        let visibleIndices = visibleLyricIndices(limit: 5)
+        let colHeight = min(460, geo.size.height * 0.5)
         let isSynchronized = player.lyrics.first?.isSynchronized ?? false
 
-        VStack(alignment: .leading, spacing: 26) {
-            if visibleIndices.isEmpty {
+        Group {
+            if player.lyrics.isEmpty {
                 Text(emptyLyricsMessage)
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(.white.opacity(0.58))
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             } else {
-                ForEach(visibleIndices, id: \.self) { index in
-                    let distance = abs(index - player.activeLineIndex)
-                    let isActive = isSynchronized && index == player.activeLineIndex
-                    Text(player.lyrics[index].text)
-                        .font(.system(size: 25, weight: .bold))
-                        .tracking(-0.3)
-                        .foregroundStyle(
-                            .white.opacity(
-                                isActive
-                                    ? 1.0
-                                    : (isSynchronized ? max(0.12, 0.52 - Double(distance) * 0.13) : 0.78)
-                            )
-                        )
-                        .shadow(color: isActive ? player.accentColor.opacity(0.5) : .clear, radius: 14)
-                        .blur(radius: isSynchronized && !isActive ? min(2.4, Double(distance) * 0.55) : 0)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentTransition(.opacity)
-                        .animation(.easeInOut(duration: 0.22), value: player.lyrics[index].text)
-                        .background(hitFrame("lyric_\(index)"))
-                        .animation(.easeInOut(duration: 0.22), value: player.activeLineIndex)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 24) {
+                            ForEach(player.lyrics.indices, id: \.self) { index in
+                                lyricsListLine(index: index, isSynchronized: isSynchronized)
+                                    .id(index)
+                            }
+                        }
+                        .padding(.vertical, colHeight / 2)
+                    }
+                    .task(id: "\(player.lyrics.first?.id.uuidString ?? "")-\(lyricsScrollTarget)") {
+                        withAnimation(.spring(response: 0.6, dampingFraction: 0.9)) {
+                            proxy.scrollTo(lyricsScrollTarget, anchor: .center)
+                        }
+                    }
                 }
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.18),
+                            .init(color: .black, location: 0.82),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .background(hitFrame("lyricsViewport"))
             }
         }
         .frame(width: colWidth, height: colHeight, alignment: .center)
+    }
+
+    @ViewBuilder
+    private func lyricsListLine(index: Int, isSynchronized: Bool) -> some View {
+        let distance = abs(index - player.activeLineIndex)
+        let isActive = isSynchronized && index == player.activeLineIndex
+        let isHovered = isSynchronized && player.hoveredControl == "lyric_\(index)"
+        let baseOpacity = isActive
+            ? 1.0
+            : (isSynchronized ? max(0.14, 0.52 - Double(distance) * 0.1) : 0.78)
+
+        Text(player.lyrics[index].text)
+            .font(.system(size: 25, weight: .bold))
+            .tracking(-0.3)
+            .foregroundStyle(.white.opacity(isHovered ? max(baseOpacity, 0.8) : baseOpacity))
+            .shadow(color: isActive ? player.accentColor.opacity(0.5) : .clear, radius: 14)
+            .blur(radius: isSynchronized && !isActive && !isHovered && distance <= 6 ? min(2.2, Double(distance) * 0.5) : 0)
+            .scaleEffect(isActive ? 1.0 : 0.96, anchor: .leading)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(.easeInOut(duration: 0.3), value: player.activeLineIndex)
+            .background(hitFrame("lyric_\(index)"))
+    }
+
+    // MARK: Cover theme
+
+    @ViewBuilder
+    private func coverModeView(geo: GeometryProxy) -> some View {
+        let barWidth = min(460, geo.size.width * 0.34)
+        let isSynchronized = player.lyrics.first?.isSynchronized ?? false
+
+        VStack(alignment: .leading, spacing: 14) {
+            Spacer(minLength: 0)
+
+            if isSynchronized, player.lyrics.indices.contains(player.activeLineIndex) {
+                let index = player.activeLineIndex
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(player.lyrics[index].text)
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundStyle(.white)
+                        .shadow(color: player.accentColor.opacity(0.55), radius: 16)
+                        .lineLimit(2)
+                        .background(hitFrame("lyric_\(index)"))
+                    if player.lyrics.indices.contains(index + 1) {
+                        Text(player.lyrics[index + 1].text)
+                            .font(.system(size: 21, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .lineLimit(1)
+                            .background(hitFrame("lyric_\(index + 1)"))
+                    }
+                }
+                .frame(maxWidth: geo.size.width * 0.7, alignment: .leading)
+                .animation(.easeInOut(duration: 0.3), value: player.activeLineIndex)
+                .padding(.bottom, 18)
+            }
+
+            Text(player.title)
+                .font(.system(size: min(64, geo.size.height * 0.07), weight: .heavy))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .contentTransition(.opacity)
+
+            Text(player.album.isEmpty ? player.artist : "\(player.artist) — \(player.album)")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(1)
+
+            HStack(alignment: .top, spacing: 36) {
+                VStack(spacing: 10) {
+                    progressBar(width: barWidth)
+                    if player.prefs.showSecondaryControls && player.mediaSource != "" {
+                        SecondaryControlsView(player: player, width: barWidth)
+                    }
+                }
+                TransportControlsView(player: player, width: min(300, geo.size.width * 0.22))
+                    .padding(.top, -14)
+            }
+            .padding(.top, 8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        .padding(.horizontal, 80)
+    }
+
+    // MARK: Cassette, ring and magazine themes
+
+    @ViewBuilder
+    private func cassetteModeView(geo: GeometryProxy) -> some View {
+        let cassetteWidth = min(470, geo.size.width * 0.32, geo.size.height * 0.62)
+        HStack(alignment: .center, spacing: 64) {
+            VStack(alignment: .leading, spacing: 18) {
+                CassetteView(
+                    artwork: player.artwork,
+                    title: player.title,
+                    artist: player.artist,
+                    isPlaying: player.isPlaying,
+                    progress: player.position / max(player.duration, 1),
+                    accent: player.accentColor,
+                    width: cassetteWidth
+                )
+                progressBar(width: cassetteWidth)
+                controlsBlock(width: cassetteWidth)
+            }
+            lyricsColumn(geo: geo)
+        }
+    }
+
+    @ViewBuilder
+    private func ringModeView(geo: GeometryProxy) -> some View {
+        let ringSize = min(400, geo.size.height * 0.36)
+        let blockWidth = min(340, ringSize * 0.9)
+        HStack(alignment: .center, spacing: 72) {
+            VStack(spacing: 16) {
+                RingVisualizerView(
+                    artwork: player.artwork,
+                    size: ringSize,
+                    isPlaying: player.isPlaying,
+                    accent: player.accentColor
+                )
+                VStack(spacing: 4) {
+                    Text(player.title)
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(player.artist)
+                        .font(.system(size: 15, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+                .frame(width: ringSize)
+                progressBar(width: blockWidth)
+                controlsBlock(width: blockWidth)
+            }
+            lyricsColumn(geo: geo)
+        }
+    }
+
+    @ViewBuilder
+    private func magazineModeView(geo: GeometryProxy) -> some View {
+        let columnWidth = min(540, geo.size.width * 0.36)
+        let isSynchronized = player.lyrics.first?.isSynchronized ?? false
+        let quoteIndex = lyricsScrollTarget
+
+        HStack(alignment: .center, spacing: min(90, geo.size.width * 0.06)) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(player.mediaSource.isEmpty ? "ŞİMDİ ÇALIYOR" : "ŞİMDİ ÇALIYOR  ·  \(player.mediaSource.uppercased())")
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(4)
+                    .foregroundStyle(.white.opacity(0.6))
+                Rectangle().fill(.white.opacity(0.55)).frame(width: columnWidth, height: 1)
+
+                HStack(alignment: .top, spacing: 22) {
+                    Group {
+                        if let artwork = player.artwork {
+                            Image(nsImage: artwork)
+                                .resizable()
+                                .aspectRatio(1, contentMode: .fill)
+                        } else {
+                            Rectangle().fill(Color.white.opacity(0.06))
+                                .overlay(Image(systemName: "music.note").foregroundStyle(.white.opacity(0.3)))
+                        }
+                    }
+                    .frame(width: columnWidth * 0.34, height: columnWidth * 0.34)
+                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                    .shadow(color: .black.opacity(0.4), radius: 14, y: 8)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(player.title)
+                            .font(.system(size: 46, weight: .bold, design: .serif))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.45)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(player.artist)
+                            .font(.system(size: 20, weight: .regular, design: .serif).italic())
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                        if !player.album.isEmpty {
+                            Text(player.album)
+                                .font(.system(size: 11, weight: .semibold))
+                                .tracking(2.5)
+                                .textCase(.uppercase)
+                                .foregroundStyle(.white.opacity(0.5))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                Rectangle().fill(.white.opacity(0.55)).frame(width: columnWidth, height: 1)
+                progressBar(width: columnWidth)
+                controlsBlock(width: columnWidth)
+            }
+            .frame(width: columnWidth, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 18) {
+                if player.lyrics.indices.contains(quoteIndex) {
+                    Text("\u{201C}")
+                        .font(.system(size: 130, weight: .bold, design: .serif))
+                        .foregroundStyle(player.accentColor)
+                        .frame(height: 70, alignment: .top)
+                        .padding(.bottom, -10)
+
+                    Text(player.lyrics[quoteIndex].text)
+                        .font(.system(size: 40, weight: .medium, design: .serif).italic())
+                        .foregroundStyle(.white)
+                        .lineSpacing(4)
+                        .lineLimit(4)
+                        .minimumScaleFactor(0.6)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .id("quote-\(quoteIndex)")
+                        .transition(.opacity.combined(with: .offset(y: 12)))
+                        .background(hitFrame("lyric_\(quoteIndex)"))
+                    if player.lyrics.indices.contains(quoteIndex + 1) {
+                        Text(player.lyrics[quoteIndex + 1].text)
+                            .font(.system(size: 20, weight: .regular, design: .serif).italic())
+                            .foregroundStyle(.white.opacity(isSynchronized ? 0.42 : 0.55))
+                            .lineLimit(2)
+                            .id("next-\(quoteIndex)")
+                            .transition(.opacity)
+                            .background(hitFrame("lyric_\(quoteIndex + 1)"))
+                    }
+                } else {
+                    Text(emptyLyricsMessage)
+                        .font(.system(size: 30, weight: .medium, design: .serif).italic())
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+
+                if !player.lyrics.isEmpty {
+                    Text("— \(player.artist)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .tracking(3)
+                        .textCase(.uppercase)
+                        .foregroundStyle(.white.opacity(0.5))
+                        .padding(.top, 6)
+                }
+            }
+            .frame(width: columnWidth, alignment: .leading)
+            .animation(.easeInOut(duration: 0.45), value: quoteIndex)
+        }
     }
 
     private func visibleLyricIndices(limit: Int) -> [Int] {
@@ -1728,7 +2227,7 @@ struct SaverConfigView: View {
 
             Divider()
 
-            Text("Kısayollar: Boşluk oynat/duraklat · ← → 10 sn · N / P parça · ↑ ↓ ses · S karıştır · R tekrar · [ ] söz zamanlaması · 0 sıfırla · T tema")
+            Text("Kısayollar: Boşluk oynat/duraklat · ← → 10 sn · N / P parça · ↑ ↓ ses · S karıştır · R tekrar · L favori (Apple Music) · [ ] söz zamanlaması · 0 sıfırla · T tema")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1958,6 +2457,7 @@ class MusicLockSaverView: ScreenSaverView {
             case "t": manager.triggerControl("theme")
             case "s": manager.triggerControl("shuffle")
             case "r": manager.triggerControl("repeat")
+            case "l": manager.triggerControl("favorite")
             case "[", ",": manager.adjustLyricsOffset(by: -0.25)
             case "]", ".": manager.adjustLyricsOffset(by: 0.25)
             case "0": manager.adjustLyricsOffset(by: 0)
